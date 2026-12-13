@@ -328,6 +328,13 @@ static std::vector<HWND> savers;
 static Cfg active;
 static bool manual;
 static ULONGLONG startTime;
+// Millisecond clock with real resolution; GetTickCount64 only ticks every ~15.6 ms, which makes motion stutter.
+static ULONGLONG HiMs() {
+    static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+    LARGE_INTEGER n;
+    QueryPerformanceCounter(&n);
+    return (ULONGLONG)(n.QuadPart * 1000 / freq.QuadPart);
+}
 static DWORD baseline;
 struct Star { float x, y, speed; };
 static std::vector<Star> stars;
@@ -452,17 +459,28 @@ static void DrawSaver(HDC mem, int w, int h, const Cfg& c, Pic& pic, ULONGLONG e
         Font dateFont(family, px * .35f, FontStyleRegular, UnitPixel);
         const BYTE* tint = tints[std::clamp(c.clockColor, 0, 6)];
         SolidBrush brush(shade(tint[0], tint[1], tint[2]));
-        gr.SetTextRenderingHint(TextRenderingHintAntiAlias);
+        // Text is filled as a path so it lands on exact sub-pixel positions; a fixed-width template keeps the
+        // box from changing size as digits change.
+        gr.SetSmoothingMode(SmoothingModeAntiAlias);
+        gr.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        StringFormat fmt(StringFormat::GenericTypographic());
+        std::wstring tmpl = text;
+        for (wchar_t& ch : tmpl) if (ch >= L'1' && ch <= L'9') ch = L'0';
         RectF box, dbox(0, 0, 0, 0);
-        gr.MeasureString(text, -1, &font, PointF(0, 0), &box);
-        if (c.clockDate) gr.MeasureString(date, -1, &dateFont, PointF(0, 0), &dbox);
+        gr.MeasureString(tmpl.c_str(), -1, &font, PointF(0, 0), &fmt, &box);
+        if (c.clockDate) gr.MeasureString(date, -1, &dateFont, PointF(0, 0), &fmt, &dbox);
         float gap = c.clockDate ? px * .12f : 0.f;
-        float bw = max(box.Width, dbox.Width), bh = box.Height + gap + dbox.Height;
+        float bw = max(box.Width, dbox.Width), bh = box.Height + gap + (c.clockDate ? dbox.Height : 0.f);
         double rate = c.clockSpeed * .00067;   // 30 -> a sweep every ~50 s
         float x = c.clockMove ? (float)(max(0.f, w - bw) * Wave(t, rate)) : (w - bw) / 2;
         float y = c.clockMove ? (float)(max(0.f, h - bh) * Wave(t, rate * 1.35)) : (h - bh) / 2;
-        gr.DrawString(text, -1, &font, PointF(x + (bw - box.Width) / 2, y), &brush);
-        if (c.clockDate) gr.DrawString(date, -1, &dateFont, PointF(x + (bw - dbox.Width) / 2, y + box.Height + gap), &brush);
+        auto put = [&](const wchar_t* str, REAL size, float left, float top) {
+            GraphicsPath path;
+            path.AddString(str, -1, family, FontStyleRegular, size, PointF(left, top), &fmt);
+            gr.FillPath(&brush, &path);
+        };
+        put(text, px, x + (bw - box.Width) / 2, y);
+        if (c.clockDate) put(date, px * .35f, x + (bw - dbox.Width) / 2, y + box.Height + gap);
     } else if (c.style == 3 && pic.img) {
         if (!pic.delays.empty()) {
             UINT at = (UINT)(elapsed % pic.total), frame = 0;
@@ -508,7 +526,7 @@ static void PaintWindow(HWND hwnd, const Cfg& c, Pic& pic, ULONGLONG elapsed) {
     EndPaint(hwnd, &ps);
 }
 
-static void PaintSaver(HWND hwnd) { PaintWindow(hwnd, active, saverPic, GetTickCount64() - startTime); }
+static void PaintSaver(HWND hwnd) { PaintWindow(hwnd, active, saverPic, HiMs() - startTime); }
 
 static LRESULT CALLBACK SaverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -537,8 +555,8 @@ static bool StartSaver(bool isManual, const Cfg& c) {
         if (isManual) MessageBoxW(hSettings, L"Choose a readable image or GIF first.", L"PixelWard", MB_ICONWARNING);
         return false;
     }
-    startTime = GetTickCount64();
-    UINT interval = active.style == 1 ? 40 : active.style == 2 ? 33 : (active.style == 3 && active.drift) ? 16 : 0;
+    startTime = HiMs();
+    UINT interval = active.style == 1 ? 40 : active.style == 2 ? 16 : (active.style == 3 && active.drift) ? 16 : 0;
     if (!interval && (!saverPic.delays.empty() || (active.fade > 0 && active.style != 0))) interval = 33;
     for (const Mon& m : Monitors()) {
         if (!Enabled(active, m.name)) continue;
@@ -569,7 +587,7 @@ static void Toggle() {
 static void Tick() {
     if (!savers.empty()) {
         DWORD input = LastInput();
-        if (GetTickCount64() - startTime < 1000) baseline = input;   // ignore the input that started it
+        if (HiMs() - startTime < 1000) baseline = input;   // ignore the input that started it
         else if (input != baseline) return StopSaver();
         if (!manual && Blocked()) StopSaver();
         return;
@@ -1057,7 +1075,7 @@ static LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Cfg c = ControlsCfg();
         c.fade = 0;
         if (c.style == 3 && previewPic.path != c.image) previewPic.Load(c.image);
-        PaintWindow(hwnd, c, previewPic, GetTickCount64() - previewStart);
+        PaintWindow(hwnd, c, previewPic, HiMs() - previewStart);
         return 0;
     }
     case WM_DESTROY: previewPic.Free(); return 0;
@@ -1069,7 +1087,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     switch (msg) {
     case WM_CREATE: {
         hSettings = hwnd;
-        previewStart = GetTickCount64();
+        previewStart = HiMs();
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
@@ -1408,7 +1426,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 0;
     }
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\PixelWard.Single");
-    if (!selftest && GetLastError() == ERROR_ALREADY_EXISTS) {
+    bool isolated = GetEnvironmentVariableW(L"PIXELWARD_HOME", nullptr, 0) > 0;   // tests run beside a real instance
+    if (!selftest && !isolated && GetLastError() == ERROR_ALREADY_EXISTS) {
         for (int tries = 0; tries < 20; ++tries) {
             if (HWND other = FindWindowW(L"PixelWardMain", nullptr)) {
                 PostMessageW(other, toggle ? WM_TOGGLE : WM_SHOW, 0, 0);
