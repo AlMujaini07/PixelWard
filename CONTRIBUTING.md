@@ -18,3 +18,10 @@ CI runs both on every push and pull request that touches the code.
 - Update `README.md` and add a line to `CHANGELOG.md` for user-visible changes.
 - Windows code is a single file, `src/main.cpp`, plain Win32 and GDI+ with no third-party dependencies.
   Keep it that way.
+
+## Releases
+
+Add a section to `CHANGELOG.md`, update `src/version.h` (both version lines), then push a matching
+tag such as `v1.0.1`. The workflow tests the Linux package and the installer, builds the Windows
+files, attests build provenance, and creates a draft release with all files and SHA-256 checksums.
+Verify a download with `gh attestation verify <file> --repo AlMujaini07/PixelWard`.
