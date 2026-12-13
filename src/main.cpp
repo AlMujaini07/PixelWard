@@ -878,12 +878,38 @@ static void SetSlider(int id, int v) {
     SendDlgItemMessageW(hSettings, id, TBM_SETPOS, TRUE, v);
     SetDlgItemTextW(hSettings, id + 1, (std::to_wstring(v) + Suffix(id)).c_str());
 }
+// Controls below the per-style options. They sit at fixed design positions (sized for the tallest style, the
+// clock) and are moved up when the selected style needs less room, so the window has no dead space.
+static const int FLOW_BASE = 290;                 // design y of the first control in the flowing block
+static std::vector<std::pair<HWND, int>> flow;    // control and its design y
+static std::vector<std::pair<HWND, int>> footer;  // bottom-row buttons and their design y offset from the block end
+static int leftColumnEnd;
+static void MoveY(HWND h, int y) {
+    RECT r;
+    GetWindowRect(h, &r);
+    POINT p = {r.left, r.top};
+    ScreenToClient(hSettings, &p);
+    SetWindowPos(h, nullptr, p.x, S(y), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static void Relayout() {
+    if (!hSettings || flow.empty()) return;
+    static const int optionsEnd[4] = {80, 194, 276, 250};   // black, starfield, clock, custom
+    int shift = optionsEnd[curStyle < 0 || curStyle > 3 ? 2 : curStyle] + 14 - FLOW_BASE;
+    for (auto& f : flow) MoveY(f.first, f.second + shift);
+    int blockEnd = 594 + shift;                              // end of the disclaimer text
+    int bottom = max(blockEnd + 26, leftColumnEnd);
+    for (auto& f : footer) MoveY(f.first, bottom);
+    RECT rc = {0, 0, S(720), S(bottom + 60)};
+    AdjustWindowRectExForDpi(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0, dpi);
+    SetWindowPos(hSettings, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
 static void ShowGroups() {
     auto show = [](std::vector<HWND>& v, bool on) { for (HWND h : v) ShowWindow(h, on ? SW_SHOW : SW_HIDE); };
     show(grpBright, curStyle != 0);
     show(grpCustom, curStyle == 3);
     show(grpStars, curStyle == 1);
     show(grpClock, curStyle == 2);
+    Relayout();
 }
 static int Brightness() { return (int)SendDlgItemMessageW(hSettings, ID_BRIGHT, TBM_GETPOS, 0, 0); }
 
@@ -1111,6 +1137,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
                      GetSystemMetricsForDpi(SM_CXSMICON, dpi), GetSystemMetricsForDpi(SM_CYSMICON, dpi), LR_DEFAULTCOLOR));
         headings.clear();
+        flow.clear();
+        footer.clear();
         grpBright.clear();
         grpCustom.clear();
         grpStars.clear();
@@ -1168,7 +1196,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         std::vector<Mon> monitors = Monitors();
         int y = 310;
         for (size_t i = 0; i < monitors.size(); ++i, y += 30) checkbox(monitors[i].label.c_str(), 24, y, 330, ID_MONITOR + (int)i);
-        int bottom = max(620, y + 20);
+        leftColumnEnd = y + 20;
+        int bottom = 620;
 
         // Right column: options for the selected style share one area
         heading(L"SCREEN SAVER", 384, 20);
@@ -1202,22 +1231,24 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         for (const wchar_t* n : {L"Soft blue-gray", L"White", L"Blue", L"Green", L"Amber", L"Red", L"Purple"})
             SendMessageW(colorBox, CB_ADDSTRING, 0, (LPARAM)n);
         std::vector<HWND> always;
-        slider(always, L"Fade in:", 290, ID_FADE, 0, 10);
-        label(L"Toggle hotkey:", 384, 330, 100);
-        edit(490, 326, 100, ID_HOTKEY);
-        label(L"e.g. Ctrl+Alt+O", 598, 330, 100, 20, ID_GRAY);
+        slider(always, L"Fade in:", FLOW_BASE, ID_FADE, 0, 10);
+        for (HWND h : always) flow.push_back({h, FLOW_BASE + (h == always[1] ? 0 : 4)});
+        flow.push_back({label(L"Toggle hotkey:", 384, 330, 100), 330});
+        flow.push_back({edit(490, 326, 100, ID_HOTKEY), 326});
+        flow.push_back({label(L"e.g. Ctrl+Alt+O", 598, 330, 100, 20, ID_GRAY), 330});
         heading(L"LIVE PREVIEW", 384, 364);
-        child(L"PixelWardPreview", L"", 0, 384, 390, 312, 110, ID_PREVIEW);
-        label(L"", 384, 506, 312, 38, ID_RISK);
-        label(L"Use at your own risk: burn-in scores are estimates, not guarantees. The authors accept no responsibility "
-              L"for panel damage.", 384, 550, 312, 44, ID_GRAY);
+        flow.push_back({headings.back(), 364});
+        flow.push_back({child(L"PixelWardPreview", L"", 0, 384, 390, 312, 110, ID_PREVIEW), 390});
+        flow.push_back({label(L"", 384, 506, 312, 38, ID_RISK), 506});
+        flow.push_back({label(L"Use at your own risk: burn-in scores are estimates, not guarantees. The authors accept no responsibility "
+                              L"for panel damage.", 384, 550, 312, 44, ID_GRAY), 550});
 
-        // Bottom row
-        push(L"Apply", 24, bottom, 84, 36, ID_APPLY);
-        push(L"Preview", 116, bottom, 84, 36, ID_PREVIEWBTN);
-        push(L"Open config file", 208, bottom, 124, 36, ID_OPENCFG);
-        push(L"Check for updates", 340, bottom, 150, 36, ID_UPDATES);
-        push(L"Close", 622, bottom, 74, 36, ID_CLOSE);
+        // Bottom row (moved by Relayout)
+        footer.push_back({push(L"Apply", 24, bottom, 84, 36, ID_APPLY), 0});
+        footer.push_back({push(L"Preview", 116, bottom, 84, 36, ID_PREVIEWBTN), 0});
+        footer.push_back({push(L"Open config file", 208, bottom, 124, 36, ID_OPENCFG), 0});
+        footer.push_back({push(L"Check for updates", 340, bottom, 150, 36, ID_UPDATES), 0});
+        footer.push_back({push(L"Close", 622, bottom, 74, 36, ID_CLOSE), 0});
 
         EnumChildWindows(hwnd, [](HWND c, LPARAM) -> BOOL { SendMessageW(c, WM_SETFONT, (WPARAM)uiFont, TRUE); return TRUE; }, 0);
         for (HWND h : headings) SendMessageW(h, WM_SETFONT, (WPARAM)boldFont, TRUE);
@@ -1425,6 +1456,33 @@ static int SelfTest(const wchar_t* report) {
     check(visible, "saver windows visible");
     StopSaver();
     check(savers.empty(), "saver stops");
+    ShowSettings();
+    check(hSettings != nullptr, "settings window opens");
+    if (hSettings) {
+        int heights[4];
+        bool tidy = true;
+        for (int style = 0; style < 4; ++style) {
+            curStyle = style;
+            ShowGroups();
+            RECT win, cl, last = {};
+            GetWindowRect(hSettings, &win);
+            heights[style] = win.bottom - win.top;
+            GetClientRect(hSettings, &cl);
+            // Nothing may overlap the bottom row, and the bottom row must leave only a small margin.
+            HWND apply = GetDlgItem(hSettings, ID_APPLY), risk = GetDlgItem(hSettings, ID_RISK), gray = nullptr;
+            RECT a, r;
+            GetWindowRect(apply, &a);
+            GetWindowRect(risk, &r);
+            POINT pa = {a.left, a.top}, pr = {r.left, r.bottom};
+            ScreenToClient(hSettings, &pa);
+            ScreenToClient(hSettings, &pr);
+            tidy = tidy && pr.y <= pa.y && cl.bottom - (pa.y + (a.bottom - a.top)) <= S(70);
+            (void)last; (void)gray;
+        }
+        check(tidy, "settings layout has no overlap or dead space at the bottom");
+        check(heights[1] < heights[2] && heights[0] < heights[1], "settings window shrinks for styles with fewer options");
+        ShowWindow(hSettings, SW_HIDE);
+    }
     FILE* f = _wfopen(report, L"wb");
     if (f) { fwrite(out.data(), 1, out.size(), f); fclose(f); }
     return failures;
