@@ -179,6 +179,27 @@ def version_key(text):
         return (0,)
 
 
+class Download(Core.QObject):
+    """Owns one reply. Bound-method connections avoid callbacks that outlive the reply."""
+    def __init__(self, parent, reply, limit, done):
+        super().__init__(parent)
+        self.reply, self.limit, self.done = reply, limit, done
+        reply.downloadProgress.connect(self.progress)
+        reply.finished.connect(self.finished)
+
+    def progress(self, got, total):
+        if got > self.limit:
+            self.reply.abort()
+
+    def finished(self):
+        status = self.reply.attribute(Net.QNetworkRequest.HttpStatusCodeAttribute)
+        ok = self.reply.error() == Net.QNetworkReply.NoError and status == 200
+        data = bytes(self.reply.readAll()) if ok else None
+        self.reply.deleteLater()
+        self.deleteLater()
+        self.done(data, status == 404)
+
+
 class Updater(Core.QObject):
     """Checks GitHub releases, verifies the package checksum, then installs it with apt."""
     LIMIT = 64 * 1024 * 1024
@@ -199,17 +220,7 @@ class Updater(Core.QObject):
         request.setAttribute(Net.QNetworkRequest.RedirectPolicyAttribute, Net.QNetworkRequest.NoLessSafeRedirectPolicy)
         if hasattr(request, "setTransferTimeout"):
             request.setTransferTimeout(20000)
-        reply = self.net.get(request)
-        reply.downloadProgress.connect(lambda got, total: reply.abort() if got > limit else None)
-
-        def finished():
-            ok = reply.error() == Net.QNetworkReply.NoError and \
-                reply.attribute(Net.QNetworkRequest.HttpStatusCodeAttribute) == 200
-            data = bytes(reply.readAll()) if ok else None
-            missing = reply.attribute(Net.QNetworkRequest.HttpStatusCodeAttribute) == 404
-            reply.deleteLater()
-            done(data, missing)
-        reply.finished.connect(finished)
+        Download(self, self.net.get(request), limit, done)
 
     def check(self):
         if self.busy:
