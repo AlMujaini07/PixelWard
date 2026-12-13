@@ -1241,6 +1241,9 @@ static bool ReadControls(Cfg& c, bool report) {
 // Apply is only available while the controls differ from the saved settings.
 static void UpdateApply() {
     if (!Ready()) return;
+    // Per-monitor audio only means something with per-monitor idle timers, so it stays greyed out until that is on.
+    HWND audio = GetDlgItem(hSettings, ID_PERAUDIO);
+    if ((IsWindowEnabled(audio) != FALSE) != Checked(ID_PERMON)) EnableWindow(audio, Checked(ID_PERMON));
     HWND button = GetDlgItem(hSettings, ID_APPLY);
     bool dirty = !(ControlsCfg() == g);
     if ((IsWindowEnabled(button) != FALSE) != dirty) EnableWindow(button, dirty);
@@ -1351,13 +1354,13 @@ static void DrawButton(const DRAWITEMSTRUCT* d) {
     if (check) {
         REAL box = (REAL)S(18), top = (rc.bottom - rc.top - box) / 2;
         RectF r(1, top, box, box);
-        if (checks[id]) RoundFill(gr, r, (REAL)S(4), Col(ACCENT));
+        if (checks[id]) RoundFill(gr, r, (REAL)S(4), disabled ? Col(RGB(50, 66, 104)) : Col(ACCENT));
         else {
-            RoundFill(gr, r, (REAL)S(4), Col(EDGE));
-            RoundFill(gr, RectF(r.X + 1, r.Y + 1, r.Width - 2, r.Height - 2), (REAL)S(4), Col(PANEL));
+            RoundFill(gr, r, (REAL)S(4), Col(disabled ? RGB(58, 60, 65) : EDGE));
+            RoundFill(gr, RectF(r.X + 1, r.Y + 1, r.Width - 2, r.Height - 2), (REAL)S(4), Col(disabled ? BG : PANEL));
         }
         if (checks[id]) {
-            Pen pen(Color(255, 255, 255, 255), (REAL)max(2, S(2)));
+            Pen pen(disabled ? Color(255, 150, 155, 165) : Color(255, 255, 255, 255), (REAL)max(2, S(2)));
             pen.SetLineJoin(LineJoinRound);
             pen.SetStartCap(LineCapRound);
             pen.SetEndCap(LineCapRound);
@@ -1367,9 +1370,9 @@ static void DrawButton(const DRAWITEMSTRUCT* d) {
         }
         RECT t = rc;
         t.left += (LONG)box + S(10);
-        SetTextColor(dc, TEXTC);
+        SetTextColor(dc, disabled ? RGB(95, 98, 105) : TEXTC);
         DrawTextW(dc, text, -1, &t, DT_VCENTER | DT_SINGLELINE | DT_LEFT);
-        if (focus) DrawFocusRect(dc, &t);
+        if (focus && !disabled) DrawFocusRect(dc, &t);
     } else {
         COLORREF fill = style ? (curStyle == id - ID_STYLE0 ? ACCENT : BUTTON) : (id == ID_APPLY ? ACCENT : BUTTON);
         if (pressed) fill = RGB(GetRValue(fill) * 3 / 4, GetGValue(fill) * 3 / 4, GetBValue(fill) * 3 / 4);
@@ -1469,7 +1472,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         checkbox(L"Stay off while an app keeps the display awake", 24, 182, 330, ID_WAKE);
         checkbox(L"Stay off during fullscreen apps", 24, 210, 330, ID_FULLSCREEN);
         checkbox(L"Independent idle timer for each monitor", 24, 238, 330, ID_PERMON);
-        checkbox(L"Detect audio per monitor (with the option above)", 24, 266, 330, ID_PERAUDIO);
+        checkbox(L"Detect audio per monitor", 24, 266, 330, ID_PERAUDIO);
         checkbox(L"Check for updates automatically", 24, 294, 330, ID_AUTOUPDATE);
         checkbox(L"Debug mode", 24, 322, 330, ID_DEBUG);
         checkbox(L"Start PixelWard with Windows", 24, 350, 330, ID_STARTUP);
@@ -1811,6 +1814,12 @@ static int SelfTest(const wchar_t* report) {
             (void)last; (void)gray;
         }
         check(tidy, "settings layout has no overlap or dead space at the bottom");
+        SetCheck(ID_PERMON, false);
+        UpdateApply();
+        bool offWhenUnticked = !IsWindowEnabled(GetDlgItem(hSettings, ID_PERAUDIO));
+        SetCheck(ID_PERMON, true);
+        UpdateApply();
+        check(offWhenUnticked && IsWindowEnabled(GetDlgItem(hSettings, ID_PERAUDIO)), "per-monitor audio is greyed out unless per-monitor idle is on");
         check(heights[1] < heights[2] && heights[0] <= heights[1], "settings window shrinks for styles with fewer options");
         ShowWindow(hSettings, SW_HIDE);
     }
