@@ -798,8 +798,19 @@ Settings::Settings() {
         tray->show();
         form->addRow(new QLabel(QStringLiteral("Close to keep running in the system tray.")));
     }
+    // Name every field explicitly; not every control picks its name up from the label beside it.
     timeout->setAccessibleName(QStringLiteral("Idle timeout"));
     light->setAccessibleName(QStringLiteral("Brightness"));
+    styleBox->setAccessibleName(QStringLiteral("Screen saver"));
+    fade->setAccessibleName(QStringLiteral("Fade in"));
+    edge->setAccessibleName(QStringLiteral("Edge compensation"));
+    starCount->setAccessibleName(QStringLiteral("Star count"));
+    starSpeed->setAccessibleName(QStringLiteral("Star speed"));
+    clockSize->setAccessibleName(QStringLiteral("Clock size"));
+    clockSpeed->setAccessibleName(QStringLiteral("Move speed"));
+    clockFont->setAccessibleName(QStringLiteral("Font"));
+    clockColor->setAccessibleName(QStringLiteral("Color"));
+    driftSpeed->setAccessibleName(QStringLiteral("Drift speed"));
     hotkey->setAccessibleName(QStringLiteral("Toggle hotkey"));
     hotkey->setAccessibleDescription(QStringLiteral("Press the key combination that starts or stops the screen saver"));
     risk->setAccessibleName(QStringLiteral("Burn-in risk"));
