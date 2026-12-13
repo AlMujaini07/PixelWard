@@ -3,7 +3,7 @@
 on:
   push:
     branches: [main]
-    paths: ['src/**', 'build.bat', '.github/workflows/build.yml']
+    paths: ['src/**', 'assets/**', 'build.bat', '.github/workflows/build.yml']
   pull_request:
 
 jobs:

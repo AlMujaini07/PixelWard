@@ -15,7 +15,8 @@ First release for Windows and Linux (X11).
 - Idle detection from `GetLastInputInfo` and XInput gamepads.
 - Stays off during audible audio and while an app keeps the display awake.
 - Start with Windows, Start menu shortcut, `--tray`, `--toggle`, `--debug`, `--uninstall`.
-- Built-in `--selftest`, run in CI.
+- Built-in `--selftest`, run in CI, covering hotkeys, config, updates and burn-in scoring.
+- Update version and manifest parsing is strict and rejects malformed or path-like versions.
 
 ### Linux
 - Native C++ with Qt 5; Debian package and generic `.tar.gz` with `install.sh`.

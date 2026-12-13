@@ -234,8 +234,36 @@ static std::string Sha256(const std::vector<BYTE>& data) {
     return hex;
 }
 
+// Strict "major.minor.patch": digits only, no leading zeros, each part at most 65535.
 static bool ParseVersion(const std::string& text, int out[3]) {
-    return sscanf_s(text.c_str(), "%d.%d.%d", &out[0], &out[1], &out[2]) == 3;
+    size_t i = 0;
+    for (int part = 0; part < 3; ++part) {
+        size_t start = i;
+        long v = 0;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+            v = v * 10 + (text[i++] - '0');
+            if (v > 65535) return false;
+        }
+        if (i == start || (text[start] == '0' && i - start > 1)) return false;
+        out[part] = (int)v;
+        if (part < 2 && (i >= text.size() || text[i++] != '.')) return false;
+    }
+    return i == text.size();
+}
+
+// Manifest line: "<version> <64 hex sha256>". result: 3 current, 4 available, 5 invalid.
+static int ParseManifest(std::string text, const char* localVersion, std::string* versionOut, std::string* shaOut) {
+    text = text.substr(0, text.find_first_of("\r\n"));
+    size_t space = text.find(' ');
+    if (space == std::string::npos) return 5;
+    std::string version = text.substr(0, space), sha = text.substr(space + 1);
+    int remote[3], local[3];
+    if (sha.size() != 64 || sha.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos ||
+        !ParseVersion(version, remote) || !ParseVersion(localVersion, local)) return 5;
+    std::transform(sha.begin(), sha.end(), sha.begin(), ::tolower);
+    *versionOut = version;
+    *shaOut = sha;
+    return std::lexicographical_compare(local, local + 3, remote, remote + 3) ? 4 : 3;
 }
 
 // ---------------------------------------------------------------- burn-in estimate
@@ -632,19 +660,7 @@ static DWORD WINAPI CheckThread(void*) {
     DWORD status = 0;
     int result = 1;
     if (Fetch(std::wstring(PIXELWARD_REPO) + L"/releases/latest/download/pixelward-update.txt", data, 512, &status)) {
-        std::string text(data.begin(), data.end());
-        text = text.substr(0, text.find_first_of("\r\n"));
-        size_t space = text.find(' ');
-        int remote[3], local[3];
-        std::string version = text.substr(0, space), sha = space == std::string::npos ? "" : text.substr(space + 1);
-        if (space == std::string::npos || sha.size() != 64 || sha.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos ||
-            !ParseVersion(version, remote) || !ParseVersion(PIXELWARD_VERSION, local)) result = 5;
-        else {
-            std::transform(sha.begin(), sha.end(), sha.begin(), ::tolower);
-            update.version = version;
-            update.sha = sha;
-            result = std::lexicographical_compare(local, local + 3, remote, remote + 3) ? 4 : 3;
-        }
+        result = ParseManifest(std::string(data.begin(), data.end()), PIXELWARD_VERSION, &update.version, &update.sha);
     } else if (status == 404) result = 2;
     PostMessageW(hMain, WM_CHECKED, result, 0);
     return 0;
@@ -1366,7 +1382,17 @@ static int SelfTest(const wchar_t* report) {
           "hotkey rejects bad input");
     check(ParseHotkey(L"", &mods, &vk) && !vk, "empty hotkey disables");
     int a[3], b[3];
-    check(ParseVersion("1.2.10", a) && ParseVersion("1.10.0", b) && std::lexicographical_compare(a, a + 3, b, b + 3), "version order");
+    check(!ParseVersion("1.0.0/other", a) && !ParseVersion("1.0", a) && !ParseVersion("1.0.0.1", a) && !ParseVersion("01.0.0", a) &&
+          !ParseVersion("1.65536.0", a) && !ParseVersion("-1.0.0", a) && !ParseVersion("", a), "version rejects malformed input");
+    check(ParseVersion("1.9.99", a) && ParseVersion("1.10.0", b) && std::lexicographical_compare(a, a + 3, b, b + 3), "version compares numerically");
+    std::string mv, ms;
+    const std::string hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    check(ParseManifest("1.10.0 " + hex + "\r\n", "1.0.0", &mv, &ms) == 4 && mv == "1.10.0" && ms == hex, "manifest: newer version available");
+    check(ParseManifest("1.0.0 " + hex, "1.0.0", &mv, &ms) == 3, "manifest: same version is current");
+    check(ParseManifest("0.9.0 " + hex, "1.0.0", &mv, &ms) == 3, "manifest: older version is current");
+    check(ParseManifest("v1.3.0 " + hex, "1.0.0", &mv, &ms) == 5 && ParseManifest("1.3.0 abc", "1.0.0", &mv, &ms) == 5 &&
+          ParseManifest("1.3.0", "1.0.0", &mv, &ms) == 5 && ParseManifest("1.3.0/x " + hex, "1.0.0", &mv, &ms) == 5, "manifest rejects malformed lines");
+    check(ParseManifest("1.3.0 " + std::string(64, 'G'), "1.0.0", &mv, &ms) == 5, "manifest rejects non-hex checksum");
     Cfg c;
     c.idle = 77; c.style = 2; c.brightness = 33; c.driftSpeed = 55; c.starCount = 250; c.clock24 = false; c.fade = 3; c.edge = 4; c.wake = false; c.fill = true; c.clockFont = L"Consolas"; c.clockColor = 3; c.clockDate = true; c.clockMove = false; c.clockSpeed = 44; c.drift = false; c.image = L"C:\\x ; y\\\x661f.png"; c.hotkey = L"Ctrl+Shift+F9";
     std::vector<Mon> monitors = Monitors();
