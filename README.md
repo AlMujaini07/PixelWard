@@ -11,10 +11,12 @@ is a visual overlay, not a lock screen.
 - Savers: black, starfield, bouncing clock, custom image or animated GIF
 - Per-monitor selection
 - Idle activation with a configurable timeout
-- Stays off while audio is playing (Windows: audible output, attributed to the monitor showing the
-  playing program; Linux: MPRIS, GNOME idle inhibitors and PulseAudio/PipeWire streams)
-- Windows: stays off during fullscreen apps and presentations, while the session is locked, and in
-  Remote Desktop sessions; optional independent idle timer for each monitor
+- Stays off while audio is playing, attributed to the monitor showing the playing program (Windows: audible
+  output; Linux: MPRIS, GNOME idle inhibitors and PulseAudio/PipeWire streams)
+- Stays off during fullscreen apps, while the session is locked, and in remote sessions (Remote Desktop,
+  ssh, xrdp)
+- Optional independent idle timer for each monitor (Windows and Linux on X11)
+- Keyboard operable, with screen reader names and roles on every control, and high contrast support on Windows
 - Global hotkey to start or stop the saver (default `Ctrl+Alt+O`)
 - Burn-in risk estimate for custom images, with a suggested safer brightness
 - Per-style options: brightness for every style; custom images get fill-to-screen, drift and drift
@@ -28,9 +30,14 @@ The burn-in estimate cannot guarantee panel protection, and no setting can.
 
 ## Windows
 
-Download `pixelward.exe` from the releases page and run it from a folder you can write to.
-The executable is not code signed, so SmartScreen may warn on first run (choose **More info**, then
+Download `pixelward-setup.exe` from the releases page and run it. It installs for your user without an
+administrator prompt (to `%LOCALAPPDATA%\Programs\PixelWard`), adds a Start menu shortcut, can start
+PixelWard when you sign in, and appears in **Apps & features** for uninstalling. Updates from inside the
+app keep working because the folder is writable. Prefer no installer? `pixelward.exe` runs from any folder
+you can write to.
+The files are not code signed, so SmartScreen may warn on first run (choose **More info**, then
 **Run anyway**). Check the download with `gh attestation verify` (see Releases) before running it.
+The version, publisher and copyright appear in the file's Properties and at the bottom of Settings.
 Settings are stored in `%APPDATA%\PixelWard\settings.ini`. **Check for updates** downloads
 the new executable, verifies its SHA-256 checksum, asks before replacing itself, and restarts.
 On first run PixelWard adds a Start menu shortcut, so Windows Search finds it by name; the
@@ -56,6 +63,13 @@ PixelWard checks for updates in the background once a day and shows a tray notif
 version exists; turn this off with **Check for updates automatically**. It only downloads a small
 version file from GitHub, and installing still needs your approval.
 
+### Accessibility
+
+Every control can be reached with Tab and operated with the keyboard (Space toggles a checkbox, Esc
+closes Settings). Checkboxes and style buttons report their role (check box, radio button) and state to
+screen readers such as Narrator and NVDA, and every field has a name. With Windows high contrast on,
+Settings uses your system colors instead of the dark theme.
+
 ### Build
 
 Requires Visual Studio 2019 or later with the C++ build tools.
@@ -64,6 +78,9 @@ Requires Visual Studio 2019 or later with the C++ build tools.
 build.bat
 build\pixelward.exe --selftest build\selftest.txt
 ```
+
+To build the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run
+`installer\build.ps1`; `installer\test.ps1` installs it silently, checks it and uninstalls it.
 
 ## Linux (Debian / Ubuntu)
 
@@ -83,8 +100,12 @@ settings. `pixelward --version` prints the version and `pixelward --debug` logs 
 `~/.local/state/pixelward/pixelward.log`.
 
 Automatic activation uses the X11 idle timer, or GNOME Mutter's idle monitor on Wayland.
-Other Wayland sessions support manual activation only. Independent idle timers for each
-monitor are Windows-only.
+Other Wayland sessions support manual activation only. Independent idle timers per monitor,
+per-monitor audio and the fullscreen rule need X11 (they use the cursor position and window
+properties); on Wayland the saver treats every screen alike. The saver never starts while the session
+is locked (GNOME, KDE, Cinnamon or logind) or in an ssh, xrdp or remote X session, and the Settings
+window shows only the options of the selected style. PixelWard checks for updates once a day
+(Debian package only) and shows a tray message when one exists.
 
 On other distributions, extract the `.tar.gz` release and run `sudo ./install.sh`
 (`sudo ./install.sh uninstall` removes it). It needs Qt 5 (Widgets, DBus, Network, SVG) and libXss; packages are built for x86-64 only.

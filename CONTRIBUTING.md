@@ -6,6 +6,7 @@ Bug reports and pull requests are welcome.
 
 - Windows: `build.bat`, then `build\pixelward.exe --selftest build\selftest.txt`. The report must list no `FAIL`.
   Close a running PixelWard first, because it locks `build\pixelward.exe`.
+  Installer: install Inno Setup 6, run `installer\build.ps1`, then `installer\test.ps1`.
 - Linux: `bash linux/package.sh` (needs cmake, qtbase5-dev, libx11-dev, libxss-dev, dpkg-dev), then
   `xvfb-run -a dbus-run-session -- build/linux/pixelward-test` after installing the package.
 
