@@ -4,6 +4,8 @@ An OLED screen saver for Windows and Linux (X11). Pick a black screen, starfield
 bouncing clock, or your own image or GIF, and choose which monitors show it. The saver
 is a visual overlay, not a lock screen.
 
+![PixelWard settings](images/settings.png)
+
 ## Features
 
 - Savers: black, starfield, bouncing clock, custom image or animated GIF
