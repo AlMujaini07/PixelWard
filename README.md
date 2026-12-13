@@ -11,8 +11,10 @@ is a visual overlay, not a lock screen.
 - Savers: black, starfield, bouncing clock, custom image or animated GIF
 - Per-monitor selection
 - Idle activation with a configurable timeout
-- Stays off while audio is playing (Windows: audible output; Linux: MPRIS, GNOME idle
-  inhibitors and PulseAudio/PipeWire streams)
+- Stays off while audio is playing (Windows: audible output, attributed to the monitor showing the
+  playing program; Linux: MPRIS, GNOME idle inhibitors and PulseAudio/PipeWire streams)
+- Windows: stays off during fullscreen apps and presentations, while the session is locked, and in
+  Remote Desktop sessions; optional independent idle timer for each monitor
 - Global hotkey to start or stop the saver (default `Ctrl+Alt+O`)
 - Burn-in risk estimate for custom images, with a suggested safer brightness
 - Per-style options: brightness for every style; custom images get fill-to-screen, drift and drift
@@ -41,7 +43,18 @@ Idle detection uses `GetLastInputInfo` plus XInput polling, because gamepads do 
 system idle timer. The saver also stays off while an app keeps the display awake (video players,
 games), which Windows reports through its execution state; both checks can be switched off.
 
-Per-monitor idle timers are not implemented: one idle timer drives all enabled monitors.
+**Independent idle timer for each monitor** (off by default) lets you keep working on one screen while
+another goes dark. The mouse counts for the monitor under the cursor; the keyboard, clicks and gamepads
+count for the cursor's monitor and the monitor of the focused window. With **Detect audio per monitor**
+on, audio only keeps awake the monitors that show the program playing it (matched by executable, so
+browser tabs work); audio from a program with no visible window blocks every monitor. An app that keeps
+the display awake blocks only the focused monitor, and a fullscreen app blocks its own monitor. Games in
+exclusive fullscreen and presentation mode block every monitor.
+
+The saver never starts while the session is locked or disconnected, or inside a Remote Desktop session.
+PixelWard checks for updates in the background once a day and shows a tray notification when a newer
+version exists; turn this off with **Check for updates automatically**. It only downloads a small
+version file from GitHub, and installing still needs your approval.
 
 ### Build
 
@@ -71,7 +84,7 @@ settings. `pixelward --version` prints the version and `pixelward --debug` logs 
 
 Automatic activation uses the X11 idle timer, or GNOME Mutter's idle monitor on Wayland.
 Other Wayland sessions support manual activation only. Independent idle timers for each
-monitor are not implemented.
+monitor are Windows-only.
 
 On other distributions, extract the `.tar.gz` release and run `sudo ./install.sh`
 (`sudo ./install.sh uninstall` removes it). It needs Qt 5 (Widgets, DBus, Network, SVG) and libXss; packages are built for x86-64 only.

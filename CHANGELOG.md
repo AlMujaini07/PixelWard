@@ -15,6 +15,10 @@ First release for Windows and Linux (X11).
 - Idle detection from `GetLastInputInfo` and XInput gamepads.
 - Stays off during audible audio and while an app keeps the display awake.
 - Start with Windows, Start menu shortcut, `--tray`, `--toggle`, `--debug`, `--uninstall`.
+- Optional independent idle timer for each monitor, with input attributed to the monitor in use.
+- Per-monitor audio detection that maps audible sessions to the monitors showing the program.
+- Fullscreen rule, and no saver while the session is locked, disconnected or remote.
+- Daily background update check with a tray notification (can be turned off).
 - Built-in `--selftest`, run in CI, covering hotkeys, config, updates and burn-in scoring.
 - Update version and manifest parsing is strict and rejects malformed or path-like versions.
 

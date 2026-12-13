@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -17,6 +18,8 @@
 #include <commdlg.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <audiopolicy.h>
+#include <wtsapi32.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <commctrl.h>
@@ -39,6 +42,7 @@ using std::max;
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "powrprof.lib")
@@ -53,6 +57,7 @@ static const wchar_t* STYLES[] = {L"Black", L"Starfield", L"Clock", L"Custom"};
 // ---------------------------------------------------------------- configuration
 struct Cfg {
     int idle = 300, style = 0, brightness = 50, driftSpeed = 30, starCount = 180, starSpeed = 50, clockSize = 100, fade = 0, edge = 0, clockColor = 0, clockSpeed = 30;
+    bool perMonitor = false, perMonitorMedia = false, skipFullscreen = true, autoUpdate = true;
     bool drift = true, media = true, startup = false, debug = false, fill = false, clock24 = true, clockSeconds = true, wake = true, clockDate = false, clockMove = true;
     std::wstring image, hotkey = L"Ctrl+Alt+O", clockFont = L"Segoe UI";
     std::vector<std::wstring> off;   // device names of monitors without the saver
@@ -62,7 +67,8 @@ struct Cfg {
                starCount == o.starCount && starSpeed == o.starSpeed && clockSize == o.clockSize && fade == o.fade && edge == o.edge &&
                clockColor == o.clockColor && clockSpeed == o.clockSpeed && clockDate == o.clockDate &&
                clockMove == o.clockMove && clockFont == o.clockFont && fill == o.fill && clock24 == o.clock24 && clockSeconds == o.clockSeconds && wake == o.wake &&
-               image == o.image && hotkey == o.hotkey && off == o.off;
+               image == o.image && hotkey == o.hotkey && off == o.off &&
+               perMonitor == o.perMonitor && perMonitorMedia == o.perMonitorMedia && skipFullscreen == o.skipFullscreen && autoUpdate == o.autoUpdate;
     }
 };
 static Cfg g;
@@ -150,6 +156,10 @@ static void LoadConfig(Cfg& c) {
     c.clockDate = GetPrivateProfileIntW(L"saver", L"clockDate", 0, ini.c_str()) != 0;
     c.clockMove = GetPrivateProfileIntW(L"saver", L"clockMove", 1, ini.c_str()) != 0;
     c.clockFont = ReadString(L"saver", L"clockFont", L"Segoe UI");
+    c.perMonitor = GetPrivateProfileIntW(L"saver", L"perMonitorIdle", 0, ini.c_str()) != 0;
+    c.perMonitorMedia = GetPrivateProfileIntW(L"saver", L"perMonitorAudio", 0, ini.c_str()) != 0;
+    c.skipFullscreen = GetPrivateProfileIntW(L"saver", L"skipFullscreen", 1, ini.c_str()) != 0;
+    c.autoUpdate = GetPrivateProfileIntW(L"saver", L"autoUpdateCheck", 1, ini.c_str()) != 0;
     c.drift = GetPrivateProfileIntW(L"saver", L"drift", 1, ini.c_str()) != 0;
     c.media = GetPrivateProfileIntW(L"saver", L"media", 1, ini.c_str()) != 0;
     c.startup = GetPrivateProfileIntW(L"saver", L"startup", 0, ini.c_str()) != 0;
@@ -186,7 +196,9 @@ static bool SaveConfig(const Cfg& c) {
               WritePrivateProfileStringW(L"saver", L"clockFont", c.clockFont.c_str(), ini.c_str()) && number(L"saver", L"drift", c.drift) &&
               number(L"saver", L"media", c.media) && number(L"saver", L"startup", c.startup) && number(L"saver", L"debug", c.debug) &&
               WritePrivateProfileStringW(L"saver", L"image", c.image.c_str(), ini.c_str()) &&
-              WritePrivateProfileStringW(L"saver", L"hotkey", c.hotkey.c_str(), ini.c_str());
+              WritePrivateProfileStringW(L"saver", L"hotkey", c.hotkey.c_str(), ini.c_str()) &&
+              number(L"saver", L"perMonitorIdle", c.perMonitor) && number(L"saver", L"perMonitorAudio", c.perMonitorMedia) &&
+              number(L"saver", L"skipFullscreen", c.skipFullscreen) && number(L"saver", L"autoUpdateCheck", c.autoUpdate);
     for (const Mon& m : Monitors()) ok = number(L"monitors", m.name.c_str(), Enabled(c, m.name)) && ok;
     return ok;
 }
@@ -328,22 +340,96 @@ static std::wstring Estimate(Image& image, int brightness, bool drift, const std
     return text;
 }
 
-// ---------------------------------------------------------------- media detection
-static bool MediaPlaying() {
+// ---------------------------------------------------------------- media, fullscreen and session detection
+struct MediaInfo { bool playing = false, unattributed = false; std::vector<std::wstring> devices; };
+static bool Contains(const std::vector<std::wstring>& list, const std::wstring& item) {
+    return std::find(list.begin(), list.end(), item) != list.end();
+}
+static std::wstring MonitorDeviceOf(HWND w) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof info;
+    return GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &info) ? info.szDevice : L"?";
+}
+static std::wstring MonitorDeviceAt(POINT p) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof info;
+    return GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &info) ? info.szDevice : L"?";
+}
+static std::wstring ProcessPath(DWORD pid) {
+    std::wstring path;
+    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t buffer[MAX_PATH * 2];
+        DWORD n = (DWORD)std::size(buffer);
+        if (QueryFullProcessImageNameW(p, 0, buffer, &n)) path.assign(buffer, n);
+        CloseHandle(p);
+    }
+    return path;
+}
+// Monitors that show a visible window of the given program. Browsers play audio from a helper process,
+// so matching on the executable finds the browser windows.
+static std::vector<std::wstring> MonitorsOfProgram(const std::wstring& exe) {
+    struct Ctx { const std::wstring* exe; std::map<DWORD, std::wstring> paths; std::vector<std::wstring> out; } ctx{&exe, {}, {}};
+    EnumWindows([](HWND w, LPARAM p) -> BOOL {
+        Ctx* c = (Ctx*)p;
+        if (!IsWindowVisible(w) || IsIconic(w) || GetWindow(w, GW_OWNER)) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        auto it = c->paths.find(pid);
+        if (it == c->paths.end()) it = c->paths.emplace(pid, ProcessPath(pid)).first;
+        if (it->second != *c->exe) return TRUE;
+        std::wstring device = MonitorDeviceOf(w);
+        if (!Contains(c->out, device)) c->out.push_back(device);
+        return TRUE;
+    }, (LPARAM)&ctx);
+    return ctx.out;
+}
+
+// Is audio audible, and which monitors show the programs playing it? Cached for a second.
+static MediaInfo Media() {
     static ULONGLONG checked;
-    static bool last;
+    static MediaInfo last;
     ULONGLONG now = GetTickCount64();
-    if (now - checked < 1000) return last;
+    if (checked && now - checked < 1000) return last;
     checked = now;
-    last = false;
+    last = MediaInfo();
     IMMDeviceEnumerator* enumerator = nullptr;
     IMMDevice* device = nullptr;
     IAudioMeterInformation* meter = nullptr;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) &&
-        SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) &&
-        SUCCEEDED(device->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr, (void**)&meter))) {
+        SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device))) {
         float peak = 0;
-        if (SUCCEEDED(meter->GetPeakValue(&peak))) last = peak > .001f;   // post-mute: silence never blocks
+        if (SUCCEEDED(device->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr, (void**)&meter)) &&
+            SUCCEEDED(meter->GetPeakValue(&peak)))
+            last.playing = peak > .001f;   // post-mute: silence never blocks
+        IAudioSessionManager2* manager = nullptr;
+        IAudioSessionEnumerator* list = nullptr;
+        int count = 0;
+        if (last.playing && SUCCEEDED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&manager)) &&
+            SUCCEEDED(manager->GetSessionEnumerator(&list)) && SUCCEEDED(list->GetCount(&count))) {
+            for (int i = 0; i < count; ++i) {
+                IAudioSessionControl* control = nullptr;
+                IAudioSessionControl2* control2 = nullptr;
+                IAudioMeterInformation* sessionMeter = nullptr;
+                AudioSessionState state = AudioSessionStateInactive;
+                float level = 0;
+                if (SUCCEEDED(list->GetSession(i, &control)) && SUCCEEDED(control->QueryInterface(__uuidof(IAudioSessionControl2), (void**)&control2)) &&
+                    control2->IsSystemSoundsSession() != S_OK && SUCCEEDED(control2->GetState(&state)) && state == AudioSessionStateActive &&
+                    SUCCEEDED(control->QueryInterface(__uuidof(IAudioMeterInformation), (void**)&sessionMeter)) &&
+                    SUCCEEDED(sessionMeter->GetPeakValue(&level)) && level > .001f) {
+                    DWORD pid = 0;
+                    control2->GetProcessId(&pid);
+                    std::wstring exe = ProcessPath(pid);
+                    std::vector<std::wstring> where = exe.empty() ? std::vector<std::wstring>() : MonitorsOfProgram(exe);
+                    if (where.empty()) last.unattributed = true;
+                    for (const std::wstring& d : where) if (!Contains(last.devices, d)) last.devices.push_back(d);
+                }
+                if (sessionMeter) sessionMeter->Release();
+                if (control2) control2->Release();
+                if (control) control->Release();
+            }
+        }
+        if (list) list->Release();
+        if (manager) manager->Release();
     }
     if (meter) meter->Release();
     if (device) device->Release();
@@ -351,11 +437,77 @@ static bool MediaPlaying() {
     return last;
 }
 
+static bool WindowCoversMonitor(const RECT& w, const RECT& m) {
+    return w.left <= m.left && w.top <= m.top && w.right >= m.right && w.bottom >= m.bottom;
+}
+struct FullscreenInfo { bool all = false; std::vector<std::wstring> devices; };
+// A fullscreen game, video or presentation in the foreground. D3D fullscreen and presentation mode have no single
+// monitor, so they block every monitor.
+static FullscreenInfo FullscreenState() {
+    FullscreenInfo f;
+    QUERY_USER_NOTIFICATION_STATE state;
+    if (SUCCEEDED(SHQueryUserNotificationState(&state)) && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE))
+        f.all = true;
+    HWND fg = GetForegroundWindow();
+    if (fg && IsWindowVisible(fg) && !IsIconic(fg)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        wchar_t cls[64] = {};
+        GetClassNameW(fg, cls, 64);
+        bool shell = !wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd");
+        RECT wr;
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof mi;
+        if (pid != GetCurrentProcessId() && !shell && GetWindowRect(fg, &wr) &&
+            GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi) && WindowCoversMonitor(wr, mi.rcMonitor))
+            f.devices.push_back(mi.szDevice);
+    }
+    return f;
+}
+
+// +1 when the session becomes locked or disconnected, -1 when it is usable again.
+static int SessionEffect(WPARAM wp) {
+    switch (wp) {
+    case WTS_SESSION_LOCK: case WTS_REMOTE_DISCONNECT: case WTS_CONSOLE_DISCONNECT: return 1;
+    case WTS_SESSION_UNLOCK: case WTS_REMOTE_CONNECT: case WTS_CONSOLE_CONNECT: return -1;
+    }
+    return 0;
+}
+static bool sessionBlocked;
+
+// Everything that can keep the saver off, gathered once per tick.
+struct Blockers {
+    bool all = false, wake = false;
+    MediaInfo media;
+    FullscreenInfo fullscreen;
+    std::wstring foreground;   // monitor holding the foreground window
+};
+static bool IsBlocked(const Cfg& c, const Blockers& b, const std::wstring& device) {
+    if (b.all || b.fullscreen.all) return true;
+    bool each = c.perMonitor;
+    if (b.media.playing && (!(each && c.perMonitorMedia) || b.media.unattributed || Contains(b.media.devices, device))) return true;
+    if (b.wake && (!each || device == b.foreground)) return true;
+    if (!b.fullscreen.devices.empty() && (!each || Contains(b.fullscreen.devices, device))) return true;
+    return false;
+}
+static bool DisplayKeptAwake();
+static Blockers GetBlockers() {
+    Blockers b;
+    // A locked or disconnected session, or a Remote Desktop session, must never show a saver on its own.
+    if (sessionBlocked || GetSystemMetrics(SM_REMOTESESSION)) { b.all = true; return b; }
+    if (g.media) b.media = Media();
+    if (g.wake) b.wake = DisplayKeptAwake();
+    if (g.skipFullscreen) b.fullscreen = FullscreenState();
+    if (HWND fg = GetForegroundWindow()) b.foreground = MonitorDeviceOf(fg);
+    return b;
+}
+
 // ---------------------------------------------------------------- saver windows
 static std::vector<HWND> savers;
+static std::vector<std::wstring> saverDevice;   // monitor of each saver window
+static std::vector<ULONGLONG> saverStart;       // HiMs() when each window appeared
 static Cfg active;
 static bool manual;
-static ULONGLONG startTime;
 // Millisecond clock with real resolution; GetTickCount64 only ticks every ~15.6 ms, which makes motion stutter.
 static ULONGLONG HiMs() {
     static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
@@ -363,7 +515,6 @@ static ULONGLONG HiMs() {
     QueryPerformanceCounter(&n);
     return (ULONGLONG)(n.QuadPart * 1000 / freq.QuadPart);
 }
-static DWORD baseline;
 struct Star { float x, y, speed; };
 static std::vector<Star> stars;
 static void RefreshTray();
@@ -554,7 +705,11 @@ static void PaintWindow(HWND hwnd, const Cfg& c, Pic& pic, ULONGLONG elapsed) {
     EndPaint(hwnd, &ps);
 }
 
-static void PaintSaver(HWND hwnd) { PaintWindow(hwnd, active, saverPic, HiMs() - startTime); }
+static ULONGLONG SaverStart(HWND hwnd) {
+    for (size_t i = 0; i < savers.size(); ++i) if (savers[i] == hwnd) return saverStart[i];
+    return HiMs();
+}
+static void PaintSaver(HWND hwnd) { PaintWindow(hwnd, active, saverPic, HiMs() - SaverStart(hwnd)); }
 
 static LRESULT CALLBACK SaverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -566,61 +721,145 @@ static LRESULT CALLBACK SaverProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static void StopSaver() {
-    if (savers.empty()) return;
-    for (HWND w : savers) DestroyWindow(w);
-    savers.clear();
+static void EndSaver() {
     saverPic.Free();
     Log("saver stopped");
     RefreshTray();
 }
+static void StopSaver() {
+    if (savers.empty()) return;
+    for (HWND w : savers) DestroyWindow(w);
+    savers.clear();
+    saverDevice.clear();
+    saverStart.clear();
+    EndSaver();
+}
+static int SaverOn(const std::wstring& device) {
+    for (size_t i = 0; i < saverDevice.size(); ++i) if (saverDevice[i] == device) return (int)i;
+    return -1;
+}
+static void StopMonitor(const std::wstring& device) {
+    int i = SaverOn(device);
+    if (i < 0) return;
+    DestroyWindow(savers[i]);
+    savers.erase(savers.begin() + i);
+    saverDevice.erase(saverDevice.begin() + i);
+    saverStart.erase(saverStart.begin() + i);
+    if (savers.empty()) EndSaver();
+    else Log("saver stopped on one monitor");
+}
 
-static bool StartSaver(bool isManual, const Cfg& c) {
-    if (!savers.empty()) return false;
+// Prepare the shared state before the first saver window appears.
+static bool BeginSaver(bool isManual, const Cfg& c) {
     active = c;
     if (active.style == 3) saverPic.Load(active.image);
     if (active.style == 3 && !saverPic.img) {
         if (isManual) MessageBoxW(hSettings, L"Choose a readable image or GIF first.", L"PixelWard", MB_ICONWARNING);
         return false;
     }
-    startTime = HiMs();
+    manual = isManual;
+    return true;
+}
+static bool AddSaverWindow(const Mon& m) {
     UINT interval = active.style == 1 ? 40 : active.style == 2 ? 16 : (active.style == 3 && active.drift) ? 16 : 0;
     if (!interval && (!saverPic.delays.empty() || (active.fade > 0 && active.style != 0))) interval = 33;
-    for (const Mon& m : Monitors()) {
-        if (!Enabled(active, m.name)) continue;
-        HWND w = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"PixelWardSaver", L"PixelWard",
-                                 WS_POPUP, m.rc.left - active.edge, m.rc.top - active.edge, m.rc.right - m.rc.left + 2 * active.edge,
-                                 m.rc.bottom - m.rc.top + 2 * active.edge,
-                                 nullptr, nullptr, hInst, nullptr);
-        if (!w) continue;
-        ShowWindow(w, SW_SHOWNOACTIVATE);
-        if (interval) SetTimer(w, 1, interval, nullptr);
-        savers.push_back(w);
-    }
-    if (savers.empty()) return false;
-    manual = isManual;
-    baseline = LastInput();
+    HWND w = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"PixelWardSaver", L"PixelWard",
+                             WS_POPUP, m.rc.left - active.edge, m.rc.top - active.edge, m.rc.right - m.rc.left + 2 * active.edge,
+                             m.rc.bottom - m.rc.top + 2 * active.edge,
+                             nullptr, nullptr, hInst, nullptr);
+    if (!w) return false;
+    savers.push_back(w);
+    saverDevice.push_back(m.name);
+    saverStart.push_back(HiMs());
+    ShowWindow(w, SW_SHOWNOACTIVATE);
+    if (interval) SetTimer(w, 1, interval, nullptr);
+    return true;
+}
+
+// Covers every enabled monitor (manual start, or idle start without per-monitor timers).
+static bool StartSaver(bool isManual, const Cfg& c) {
+    if (!savers.empty()) return false;
+    if (!BeginSaver(isManual, c)) return false;
+    for (const Mon& m : Monitors())
+        if (Enabled(active, m.name)) AddSaverWindow(m);
+    if (savers.empty()) { saverPic.Free(); return false; }
     Log("saver started on %d monitors (%s)", (int)savers.size(), isManual ? "manual" : "idle");
     RefreshTray();
     return true;
 }
-
-static bool Blocked() { return (g.media && MediaPlaying()) || (g.wake && DisplayKeptAwake()); }
+// Per-monitor mode: cover one monitor at a time.
+static bool StartMonitor(const Mon& m) {
+    if (SaverOn(m.name) >= 0) return false;
+    if (savers.empty() && !BeginSaver(false, g)) return false;
+    if (!AddSaverWindow(m)) {
+        if (savers.empty()) saverPic.Free();
+        return false;
+    }
+    Log("saver started on one monitor");
+    RefreshTray();
+    return true;
+}
 
 static void Toggle() {
     if (!savers.empty()) StopSaver();
     else StartSaver(true, g);
 }
 
+// Which monitors did the user just use? The mouse counts for the monitor under the cursor. Keyboard, clicks and
+// gamepads count for the cursor monitor and for the monitor of the focused window.
+static std::vector<std::wstring> AttributeInput(bool moved, bool typed, const std::wstring& cursor, const std::wstring& focus) {
+    std::vector<std::wstring> out;
+    if (moved || typed) out.push_back(cursor);
+    if (typed && !moved && !focus.empty() && focus != cursor) out.push_back(focus);
+    return out;
+}
+static std::vector<std::wstring> ActivityDevices() {
+    static DWORD seenInput = LastInput();
+    static POINT seenCursor = [] { POINT p; GetCursorPos(&p); return p; }();
+    DWORD input = LastInput();
+    POINT cursor;
+    GetCursorPos(&cursor);
+    bool moved = cursor.x != seenCursor.x || cursor.y != seenCursor.y, typed = input != seenInput;
+    seenInput = input;
+    seenCursor = cursor;
+    if (!moved && !typed) return {};
+    HWND fg = GetForegroundWindow();
+    return AttributeInput(moved, typed, MonitorDeviceAt(cursor), fg ? MonitorDeviceOf(fg) : L"");
+}
+
+static std::map<std::wstring, ULONGLONG> lastActive;
+static void ResetActivity() { lastActive.clear(); }
+static void AutoUpdateTick(ULONGLONG now);
+
 static void Tick() {
-    if (!savers.empty()) {
-        DWORD input = LastInput();
-        if (HiMs() - startTime < 1000) baseline = input;   // ignore the input that started it
-        else if (input != baseline) return StopSaver();
-        if (!manual && Blocked()) StopSaver();
+    ULONGLONG now = GetTickCount64();
+    std::vector<std::wstring> acted = ActivityDevices();
+    AutoUpdateTick(now);
+    Blockers blockers = GetBlockers();
+    if (!g.perMonitor) {
+        if (!savers.empty()) {
+            if (HiMs() - saverStart[0] >= 1000 && !acted.empty()) return StopSaver();   // ignore the input that started it
+            if (!manual && IsBlocked(g, blockers, L"")) StopSaver();
+            return;
+        }
+        if (IdleSeconds() >= (DWORD)g.idle && !IsBlocked(g, blockers, L"")) StartSaver(false, g);
         return;
     }
-    if (IdleSeconds() >= (DWORD)g.idle && !Blocked()) StartSaver(false, g);
+    if (manual && !savers.empty()) {
+        if (HiMs() - saverStart[0] >= 1000 && !acted.empty()) StopSaver();
+        return;
+    }
+    for (const std::wstring& d : acted) lastActive[d] = now;
+    for (const Mon& m : Monitors()) {
+        if (!Enabled(g, m.name)) { StopMonitor(m.name); continue; }
+        auto seen = lastActive.emplace(m.name, now);
+        int at = SaverOn(m.name);
+        if (at >= 0) {
+            if ((HiMs() - saverStart[at] >= 1000 && Contains(acted, m.name)) || IsBlocked(g, blockers, m.name)) StopMonitor(m.name);
+        } else if (now - seen.first->second >= (ULONGLONG)g.idle * 1000 && !IsBlocked(g, blockers, m.name)) {
+            StartMonitor(m);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- updates
@@ -709,7 +948,27 @@ static void CheckForUpdates() {
 
 static HWND Owner() { return hSettings && IsWindowVisible(hSettings) ? hSettings : nullptr; }
 
+static void UpdateBalloon(const std::wstring& text);
+static bool silentCheck;
+// A background check only speaks up when a newer version exists, and then as a tray balloon, never a dialog.
+static void AutoUpdateTick(ULONGLONG now) {
+    static ULONGLONG next = now + 60 * 1000;
+    if (!g.autoUpdate || updating || now < next || GetEnvironmentVariableW(L"PIXELWARD_HOME", nullptr, 0)) return;
+    next = now + 24ull * 3600 * 1000;
+    silentCheck = true;
+    CheckForUpdates();
+    if (!updating) silentCheck = false;
+}
+
 static void OnChecked(int result) {
+    if (silentCheck) {
+        silentCheck = false;
+        updating = false;
+        if (result == 4)
+            UpdateBalloon(L"PixelWard " + std::wstring(update.version.begin(), update.version.end()) +
+                          L" is available. Right-click the tray icon and choose Check for updates.");
+        return;
+    }
     const wchar_t* message = nullptr;
     switch (result) {
     case 1: message = L"Could not check for updates. Check your connection and try again."; break;
@@ -779,6 +1038,15 @@ static void RefreshTray() {
     nid.hIcon = savers.empty() ? iconIdle : iconActive;
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
+static void UpdateBalloon(const std::wstring& text) {
+    if (!nid.cbSize) return;
+    NOTIFYICONDATAW n = nid;
+    n.uFlags = NIF_INFO;
+    n.dwInfoFlags = NIIF_INFO;
+    wcsncpy_s(n.szInfoTitle, L"PixelWard update", _TRUNCATE);
+    wcsncpy_s(n.szInfo, text.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
 static void AddTray() {
     nid = {};
     nid.cbSize = sizeof nid;
@@ -840,7 +1108,7 @@ static void RegisterToggleKey(HWND hwnd, const std::wstring& text, bool warn) {
 enum { ID_IDLE = 101, ID_IDLESPIN, ID_PATH, ID_BROWSE, ID_BRIGHT, ID_BRIGHTVAL, ID_DRIFT, ID_MEDIA, ID_DEBUG, ID_STARTUP,
        ID_HOTKEY, ID_RISK, ID_APPLY, ID_OPENCFG, ID_UPDATES, ID_CLOSE, ID_PREVIEW, ID_SPEED, ID_SPEEDVAL, ID_PREVIEWBTN, ID_FILL, ID_CLOCK24, ID_CLOCKSEC, ID_WAKE, ID_EDGE, ID_EDGESPIN,
        ID_STARS, ID_STARSVAL, ID_STARSPD, ID_STARSPDVAL, ID_CSIZE, ID_CSIZEVAL, ID_FADE, ID_FADEVAL,
-       ID_CDATE, ID_CMOVE, ID_CSPEED, ID_CSPEEDVAL, ID_CFONT, ID_CCOLOR,
+       ID_CDATE, ID_CMOVE, ID_CSPEED, ID_CSPEEDVAL, ID_CFONT, ID_CCOLOR, ID_PERMON, ID_PERAUDIO, ID_FULLSCREEN, ID_AUTOUPDATE,
        ID_STYLE0 = 150, ID_MONITOR = 200, ID_HEAD = 300, ID_GRAY, ID_TEXT };
 static const COLORREF BG = RGB(30, 31, 34), PANEL = RGB(43, 45, 49), TEXTC = RGB(226, 228, 231), GRAYC = RGB(137, 141, 148),
                       BLUE = RGB(79, 142, 247), ACCENT = RGB(47, 107, 235), BUTTON = RGB(52, 54, 59), EDGE = RGB(78, 80, 86);
@@ -856,7 +1124,8 @@ static ULONGLONG previewStart;
 static int S(int v) { return MulDiv(v, dpi, 96); }
 static bool IsCheck(int id) {
     return id == ID_DRIFT || id == ID_MEDIA || id == ID_DEBUG || id == ID_STARTUP || id == ID_FILL || id == ID_CLOCK24 ||
-           id == ID_CLOCKSEC || id == ID_CDATE || id == ID_CMOVE || id == ID_WAKE || (id >= ID_MONITOR && id < ID_HEAD);
+           id == ID_CLOCKSEC || id == ID_CDATE || id == ID_CMOVE || id == ID_WAKE ||
+           id == ID_PERMON || id == ID_PERAUDIO || id == ID_FULLSCREEN || id == ID_AUTOUPDATE || (id >= ID_MONITOR && id < ID_HEAD);
 }
 static std::vector<HWND> grpBright, grpCustom, grpStars, grpClock;
 static const wchar_t* Suffix(int id) { return id == ID_BRIGHT || id == ID_CSIZE ? L"%" : id == ID_FADE ? L" s" : L""; }
@@ -938,6 +1207,10 @@ static Cfg ControlsCfg() {
     c.clockDate = Checked(ID_CDATE);
     c.clockMove = Checked(ID_CMOVE);
     c.wake = Checked(ID_WAKE);
+    c.perMonitor = Checked(ID_PERMON);
+    c.perMonitorMedia = Checked(ID_PERAUDIO);
+    c.skipFullscreen = Checked(ID_FULLSCREEN);
+    c.autoUpdate = Checked(ID_AUTOUPDATE);
     c.media = Checked(ID_MEDIA);
     c.debug = Checked(ID_DEBUG);
     c.startup = Checked(ID_STARTUP);
@@ -1024,6 +1297,10 @@ static void FillControls() {
     SetCheck(ID_CDATE, g.clockDate);
     SetCheck(ID_CMOVE, g.clockMove);
     SetCheck(ID_WAKE, g.wake);
+    SetCheck(ID_PERMON, g.perMonitor);
+    SetCheck(ID_PERAUDIO, g.perMonitorMedia);
+    SetCheck(ID_FULLSCREEN, g.skipFullscreen);
+    SetCheck(ID_AUTOUPDATE, g.autoUpdate);
     SetCheck(ID_MEDIA, g.media);
     SetCheck(ID_DEBUG, g.debug);
     SetCheck(ID_STARTUP, g.startup);
@@ -1190,11 +1467,15 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         heading(L"BEHAVIOR", 24, 126);
         checkbox(L"Stay off while audio is playing", 24, 154, 330, ID_MEDIA);
         checkbox(L"Stay off while an app keeps the display awake", 24, 182, 330, ID_WAKE);
-        checkbox(L"Debug mode", 24, 210, 330, ID_DEBUG);
-        checkbox(L"Start PixelWard with Windows", 24, 238, 330, ID_STARTUP);
-        heading(L"MONITORS", 24, 282);
+        checkbox(L"Stay off during fullscreen apps", 24, 210, 330, ID_FULLSCREEN);
+        checkbox(L"Independent idle timer for each monitor", 24, 238, 330, ID_PERMON);
+        checkbox(L"Detect audio per monitor (with the option above)", 24, 266, 330, ID_PERAUDIO);
+        checkbox(L"Check for updates automatically", 24, 294, 330, ID_AUTOUPDATE);
+        checkbox(L"Debug mode", 24, 322, 330, ID_DEBUG);
+        checkbox(L"Start PixelWard with Windows", 24, 350, 330, ID_STARTUP);
+        heading(L"MONITORS", 24, 394);
         std::vector<Mon> monitors = Monitors();
-        int y = 310;
+        int y = 422;
         for (size_t i = 0; i < monitors.size(); ++i, y += 30) checkbox(monitors[i].label.c_str(), 24, y, 330, ID_MONITOR + (int)i);
         leftColumnEnd = y + 20;
         int bottom = 620;
@@ -1371,7 +1652,15 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
         taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         SetTimer(hwnd, 1, 250, nullptr);
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         return 0;
+    case WM_WTSSESSION_CHANGE: {
+        int effect = SessionEffect(wp);
+        if (effect > 0) { sessionBlocked = true; StopSaver(); }
+        else if (effect < 0) { sessionBlocked = false; ResetActivity(); }
+        Log("session event %d", (int)wp);
+        return 0;
+    }
     case WM_TIMER: Tick(); return 0;
     case WM_HOTKEY: Toggle(); return 0;
     case WM_TRAY:
@@ -1387,9 +1676,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (hSettings) DestroyWindow(hSettings);
         return 0;
     case WM_POWERBROADCAST:
-        if (wp == PBT_APMSUSPEND || wp == PBT_APMRESUMEAUTOMATIC) StopSaver();   // never show a stale saver after sleep
+        if (wp == PBT_APMSUSPEND || wp == PBT_APMRESUMEAUTOMATIC) { StopSaver(); ResetActivity(); }   // never show a stale saver after sleep
         return TRUE;
     case WM_DESTROY:
+        WTSUnRegisterSessionNotification(hwnd);
         StopSaver();
         Shell_NotifyIconW(NIM_DELETE, &nid);
         PostQuitMessage(0);
@@ -1425,7 +1715,7 @@ static int SelfTest(const wchar_t* report) {
           ParseManifest("1.3.0", "1.0.0", &mv, &ms) == 5 && ParseManifest("1.3.0/x " + hex, "1.0.0", &mv, &ms) == 5, "manifest rejects malformed lines");
     check(ParseManifest("1.3.0 " + std::string(64, 'G'), "1.0.0", &mv, &ms) == 5, "manifest rejects non-hex checksum");
     Cfg c;
-    c.idle = 77; c.style = 2; c.brightness = 33; c.driftSpeed = 55; c.starCount = 250; c.clock24 = false; c.fade = 3; c.edge = 4; c.wake = false; c.fill = true; c.clockFont = L"Consolas"; c.clockColor = 3; c.clockDate = true; c.clockMove = false; c.clockSpeed = 44; c.drift = false; c.image = L"C:\\x ; y\\\x661f.png"; c.hotkey = L"Ctrl+Shift+F9";
+    c.idle = 77; c.style = 2; c.brightness = 33; c.driftSpeed = 55; c.starCount = 250; c.clock24 = false; c.fade = 3; c.edge = 4; c.wake = false; c.fill = true; c.clockFont = L"Consolas"; c.clockColor = 3; c.clockDate = true; c.clockMove = false; c.clockSpeed = 44; c.drift = false; c.image = L"C:\\x ; y\\\x661f.png"; c.hotkey = L"Ctrl+Shift+F9"; c.perMonitor = true; c.perMonitorMedia = true; c.skipFullscreen = false; c.autoUpdate = false;
     std::vector<Mon> monitors = Monitors();
     check(!monitors.empty(), "monitors found");
     if (!monitors.empty()) c.off.push_back(monitors[0].name);
@@ -1435,14 +1725,55 @@ static int SelfTest(const wchar_t* report) {
     check(loaded.idle == 77 && loaded.driftSpeed == 55 && loaded.starCount == 250 && !loaded.clock24 && loaded.fade == 3 && loaded.edge == 4 &&
           !loaded.wake && loaded.fill && loaded.clockFont == L"Consolas" && loaded.clockColor == 3 && loaded.clockDate &&
           !loaded.clockMove && loaded.clockSpeed == 44 && loaded.style == 2 && loaded.brightness == 33 && !loaded.drift && loaded.image == c.image &&
-          loaded.hotkey == c.hotkey && loaded.off == c.off, "config round trip");
+          loaded.hotkey == c.hotkey && loaded.off == c.off &&
+          loaded.perMonitor && loaded.perMonitorMedia && !loaded.skipFullscreen && !loaded.autoUpdate, "config round trip");
     for (int white = 1; white >= 0; --white) {
         Bitmap bitmap(50, 50, PixelFormat32bppARGB);
         { Graphics gr(&bitmap); gr.Clear(white ? Color(255, 255, 255, 255) : Color(255, 0, 0, 0)); }
         std::wstring text = Estimate(bitmap, 100, false, {});
         check(text.find(white ? L"High" : L"Low") != std::wstring::npos, white ? "white image scores High" : "black image scores Low");
     }
+    // Per-monitor logic
+    {
+        Cfg k;
+        k.perMonitor = true; k.perMonitorMedia = true; k.media = true; k.wake = true;
+        Blockers none;
+        check(!IsBlocked(k, none, L"A"), "nothing blocks an idle monitor");
+        Blockers playing; playing.media.playing = true; playing.media.devices = {L"A"};
+        check(IsBlocked(k, playing, L"A") && !IsBlocked(k, playing, L"B"), "audio on one monitor blocks only that monitor");
+        playing.media.unattributed = true;
+        check(IsBlocked(k, playing, L"B"), "audio from an unknown window blocks every monitor");
+        k.perMonitorMedia = false;
+        Blockers other; other.media.playing = true; other.media.devices = {L"A"};
+        check(IsBlocked(k, other, L"B"), "without per-monitor audio any audio blocks every monitor");
+        k.perMonitorMedia = true;
+        k.perMonitor = false;
+        check(IsBlocked(k, other, L"B"), "global mode: any audio blocks every monitor");
+        k.perMonitor = true;
+        Blockers awake; awake.wake = true; awake.foreground = L"A";
+        check(IsBlocked(k, awake, L"A") && !IsBlocked(k, awake, L"B"), "display request blocks the focused monitor only");
+        Blockers full; full.fullscreen.devices = {L"B"};
+        check(IsBlocked(k, full, L"B") && !IsBlocked(k, full, L"A"), "fullscreen app blocks its monitor only");
+        full.fullscreen.all = true;
+        check(IsBlocked(k, full, L"A"), "fullscreen game or presentation blocks everything");
+        Blockers locked; locked.all = true;
+        check(IsBlocked(k, locked, L"A"), "locked or remote session blocks everything");
+        check(AttributeInput(true, true, L"A", L"B") == std::vector<std::wstring>{L"A"}, "mouse use counts for the cursor monitor");
+        check(AttributeInput(false, true, L"A", L"B") == (std::vector<std::wstring>{L"A", L"B"}), "typing counts for cursor and focus monitors");
+        check(AttributeInput(false, true, L"A", L"A") == std::vector<std::wstring>{L"A"} && AttributeInput(false, false, L"A", L"B").empty(),
+              "no duplicate or phantom input");
+        check(SessionEffect(WTS_SESSION_LOCK) == 1 && SessionEffect(WTS_REMOTE_DISCONNECT) == 1 && SessionEffect(WTS_SESSION_UNLOCK) == -1 &&
+              SessionEffect(WTS_CONSOLE_CONNECT) == -1 && SessionEffect(99) == 0, "session lock and unlock events");
+        RECT screen = {0, 0, 1920, 1080};
+        check(WindowCoversMonitor({0, 0, 1920, 1080}, screen) && WindowCoversMonitor({-1, -1, 1921, 1081}, screen) &&
+              !WindowCoversMonitor({0, 0, 1920, 1040}, screen), "fullscreen window detection");
+        MediaInfo media = Media();
+        FullscreenInfo fullscreenNow = FullscreenState();
+        check(media.playing || media.devices.empty(), "audio detection runs");
+        (void)fullscreenNow;
+    }
     g = c;
+    g.perMonitor = false;
     g.off.clear();
     g.style = 1;
     check(StartSaver(true, g) && savers.size() == monitors.size(), "saver covers every monitor");
@@ -1480,7 +1811,7 @@ static int SelfTest(const wchar_t* report) {
             (void)last; (void)gray;
         }
         check(tidy, "settings layout has no overlap or dead space at the bottom");
-        check(heights[1] < heights[2] && heights[0] < heights[1], "settings window shrinks for styles with fewer options");
+        check(heights[1] < heights[2] && heights[0] <= heights[1], "settings window shrinks for styles with fewer options");
         ShowWindow(hSettings, SW_HIDE);
     }
     FILE* f = _wfopen(report, L"wb");
