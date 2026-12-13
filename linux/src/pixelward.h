@@ -157,6 +157,7 @@ struct Inputs {
     bool operator==(const Inputs& o) const {
         return path == o.path && brightness == o.brightness && drift == o.drift && ratios == o.ratios;
     }
+    bool operator!=(const Inputs& o) const { return !(*this == o); }
 };
 
 class Analysis : public QThread {
