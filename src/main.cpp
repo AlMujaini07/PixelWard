@@ -52,15 +52,16 @@ static const wchar_t* STYLES[] = {L"Black", L"Starfield", L"Clock", L"Custom"};
 
 // ---------------------------------------------------------------- configuration
 struct Cfg {
-    int idle = 300, style = 0, brightness = 50, driftSpeed = 30, starCount = 180, starSpeed = 50, clockSize = 100, fade = 0, edge = 0;
-    bool drift = true, media = true, startup = false, debug = false, fill = false, clock24 = true, clockSeconds = true, wake = true;
-    std::wstring image, hotkey = L"Ctrl+Alt+O";
+    int idle = 300, style = 0, brightness = 50, driftSpeed = 30, starCount = 180, starSpeed = 50, clockSize = 100, fade = 0, edge = 0, clockColor = 0, clockSpeed = 30;
+    bool drift = true, media = true, startup = false, debug = false, fill = false, clock24 = true, clockSeconds = true, wake = true, clockDate = false, clockMove = true;
+    std::wstring image, hotkey = L"Ctrl+Alt+O", clockFont = L"Segoe UI";
     std::vector<std::wstring> off;   // device names of monitors without the saver
     bool operator==(const Cfg& o) const {
         return idle == o.idle && style == o.style && brightness == o.brightness && driftSpeed == o.driftSpeed &&
                drift == o.drift && media == o.media && startup == o.startup && debug == o.debug &&
                starCount == o.starCount && starSpeed == o.starSpeed && clockSize == o.clockSize && fade == o.fade && edge == o.edge &&
-               fill == o.fill && clock24 == o.clock24 && clockSeconds == o.clockSeconds && wake == o.wake &&
+               clockColor == o.clockColor && clockSpeed == o.clockSpeed && clockDate == o.clockDate &&
+               clockMove == o.clockMove && clockFont == o.clockFont && fill == o.fill && clock24 == o.clock24 && clockSeconds == o.clockSeconds && wake == o.wake &&
                image == o.image && hotkey == o.hotkey && off == o.off;
     }
 };
@@ -144,6 +145,11 @@ static void LoadConfig(Cfg& c) {
     c.clock24 = GetPrivateProfileIntW(L"saver", L"clock24", 1, ini.c_str()) != 0;
     c.clockSeconds = GetPrivateProfileIntW(L"saver", L"clockSeconds", 1, ini.c_str()) != 0;
     c.wake = GetPrivateProfileIntW(L"saver", L"respectWake", 1, ini.c_str()) != 0;
+    c.clockColor = std::clamp((int)GetPrivateProfileIntW(L"saver", L"clockColor", 0, ini.c_str()), 0, 6);
+    c.clockSpeed = std::clamp((int)GetPrivateProfileIntW(L"saver", L"clockSpeed", 30, ini.c_str()), 1, 100);
+    c.clockDate = GetPrivateProfileIntW(L"saver", L"clockDate", 0, ini.c_str()) != 0;
+    c.clockMove = GetPrivateProfileIntW(L"saver", L"clockMove", 1, ini.c_str()) != 0;
+    c.clockFont = ReadString(L"saver", L"clockFont", L"Segoe UI");
     c.drift = GetPrivateProfileIntW(L"saver", L"drift", 1, ini.c_str()) != 0;
     c.media = GetPrivateProfileIntW(L"saver", L"media", 1, ini.c_str()) != 0;
     c.startup = GetPrivateProfileIntW(L"saver", L"startup", 0, ini.c_str()) != 0;
@@ -174,7 +180,10 @@ static bool SaveConfig(const Cfg& c) {
               number(L"saver", L"starSpeed", c.starSpeed) && number(L"saver", L"clockSize", c.clockSize) &&
               number(L"saver", L"fadeSeconds", c.fade) && number(L"saver", L"edgePixels", c.edge) &&
               number(L"saver", L"fill", c.fill) && number(L"saver", L"clock24", c.clock24) &&
-              number(L"saver", L"clockSeconds", c.clockSeconds) && number(L"saver", L"respectWake", c.wake) && number(L"saver", L"drift", c.drift) &&
+              number(L"saver", L"clockSeconds", c.clockSeconds) && number(L"saver", L"respectWake", c.wake) && number(L"saver", L"clockColor", c.clockColor) &&
+              number(L"saver", L"clockSpeed", c.clockSpeed) && number(L"saver", L"clockDate", c.clockDate) &&
+              number(L"saver", L"clockMove", c.clockMove) &&
+              WritePrivateProfileStringW(L"saver", L"clockFont", c.clockFont.c_str(), ini.c_str()) && number(L"saver", L"drift", c.drift) &&
               number(L"saver", L"media", c.media) && number(L"saver", L"startup", c.startup) && number(L"saver", L"debug", c.debug) &&
               WritePrivateProfileStringW(L"saver", L"image", c.image.c_str(), ini.c_str()) &&
               WritePrivateProfileStringW(L"saver", L"hotkey", c.hotkey.c_str(), ini.c_str());
@@ -421,7 +430,9 @@ static void DrawSaver(HDC mem, int w, int h, const Cfg& c, Pic& pic, ULONGLONG e
             gr.FillRectangle(&brush, (int)(w * s.x), (int)(h * fmod(s.y + s.speed * speedFactor * t, 1.0)), size, size);
         }
     } else if (c.style == 2) {
-        wchar_t text[32];
+        static const BYTE tints[7][3] = {{90, 96, 108}, {190, 190, 190}, {60, 110, 200}, {60, 160, 90},
+                                         {210, 150, 50}, {190, 70, 70}, {150, 90, 200}};
+        wchar_t text[32], date[64] = L"";
         SYSTEMTIME now;
         GetLocalTime(&now);
         if (c.clock24) {
@@ -433,14 +444,25 @@ static void DrawSaver(HDC mem, int w, int h, const Cfg& c, Pic& pic, ULONGLONG e
             if (c.clockSeconds) swprintf_s(text, L"%d:%02d:%02d %s", hour, now.wMinute, now.wSecond, half);
             else swprintf_s(text, L"%d:%02d %s", hour, now.wMinute, half);
         }
-        FontFamily family(L"Segoe UI");
-        Font font(&family, (REAL)max(12.0, min(w, h) / 12.0 * c.clockSize / 100.0), FontStyleRegular, UnitPixel);
-        SolidBrush brush(shade(90, 96, 108));
-        RectF box;
-        gr.MeasureString(text, -1, &font, PointF(0, 0), &box);
+        if (c.clockDate) GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_LONGDATE, &now, nullptr, date, 64, nullptr);
+        FontFamily requested(c.clockFont.c_str());
+        const FontFamily* family = requested.IsAvailable() ? &requested : FontFamily::GenericSansSerif();
+        REAL px = (REAL)max(12.0, min(w, h) / 12.0 * c.clockSize / 100.0);
+        Font font(family, px, FontStyleRegular, UnitPixel);
+        Font dateFont(family, px * .35f, FontStyleRegular, UnitPixel);
+        const BYTE* tint = tints[std::clamp(c.clockColor, 0, 6)];
+        SolidBrush brush(shade(tint[0], tint[1], tint[2]));
         gr.SetTextRenderingHint(TextRenderingHintAntiAlias);
-        gr.DrawString(text, -1, &font, PointF((REAL)(max(0.f, w - box.Width) * Wave(t, .02)),
-                      (REAL)(max(0.f, h - box.Height) * Wave(t, .027))), &brush);
+        RectF box, dbox(0, 0, 0, 0);
+        gr.MeasureString(text, -1, &font, PointF(0, 0), &box);
+        if (c.clockDate) gr.MeasureString(date, -1, &dateFont, PointF(0, 0), &dbox);
+        float gap = c.clockDate ? px * .12f : 0.f;
+        float bw = max(box.Width, dbox.Width), bh = box.Height + gap + dbox.Height;
+        double rate = c.clockSpeed * .00067;   // 30 -> a sweep every ~50 s
+        float x = c.clockMove ? (float)(max(0.f, w - bw) * Wave(t, rate)) : (w - bw) / 2;
+        float y = c.clockMove ? (float)(max(0.f, h - bh) * Wave(t, rate * 1.35)) : (h - bh) / 2;
+        gr.DrawString(text, -1, &font, PointF(x + (bw - box.Width) / 2, y), &brush);
+        if (c.clockDate) gr.DrawString(date, -1, &dateFont, PointF(x + (bw - dbox.Width) / 2, y + box.Height + gap), &brush);
     } else if (c.style == 3 && pic.img) {
         if (!pic.delays.empty()) {
             UINT at = (UINT)(elapsed % pic.total), frame = 0;
@@ -784,7 +806,8 @@ static void RegisterToggleKey(HWND hwnd, const std::wstring& text, bool warn) {
 enum { ID_IDLE = 101, ID_IDLESPIN, ID_PATH, ID_BROWSE, ID_BRIGHT, ID_BRIGHTVAL, ID_DRIFT, ID_MEDIA, ID_DEBUG, ID_STARTUP,
        ID_HOTKEY, ID_RISK, ID_APPLY, ID_OPENCFG, ID_UPDATES, ID_CLOSE, ID_PREVIEW, ID_SPEED, ID_SPEEDVAL, ID_PREVIEWBTN, ID_FILL, ID_CLOCK24, ID_CLOCKSEC, ID_WAKE, ID_EDGE, ID_EDGESPIN,
        ID_STARS, ID_STARSVAL, ID_STARSPD, ID_STARSPDVAL, ID_CSIZE, ID_CSIZEVAL, ID_FADE, ID_FADEVAL,
-       ID_STYLE0 = 140, ID_MONITOR = 200, ID_HEAD = 300, ID_GRAY, ID_TEXT };
+       ID_CDATE, ID_CMOVE, ID_CSPEED, ID_CSPEEDVAL, ID_CFONT, ID_CCOLOR,
+       ID_STYLE0 = 150, ID_MONITOR = 200, ID_HEAD = 300, ID_GRAY, ID_TEXT };
 static const COLORREF BG = RGB(30, 31, 34), PANEL = RGB(43, 45, 49), TEXTC = RGB(226, 228, 231), GRAYC = RGB(137, 141, 148),
                       BLUE = RGB(79, 142, 247), ACCENT = RGB(47, 107, 235), BUTTON = RGB(52, 54, 59), EDGE = RGB(78, 80, 86);
 static const COLORREF GOOD = RGB(76, 200, 120), WARN = RGB(240, 180, 60), BAD = RGB(235, 90, 90);
@@ -799,7 +822,7 @@ static ULONGLONG previewStart;
 static int S(int v) { return MulDiv(v, dpi, 96); }
 static bool IsCheck(int id) {
     return id == ID_DRIFT || id == ID_MEDIA || id == ID_DEBUG || id == ID_STARTUP || id == ID_FILL || id == ID_CLOCK24 ||
-           id == ID_CLOCKSEC || id == ID_WAKE || (id >= ID_MONITOR && id < ID_HEAD);
+           id == ID_CLOCKSEC || id == ID_CDATE || id == ID_CMOVE || id == ID_WAKE || (id >= ID_MONITOR && id < ID_HEAD);
 }
 static std::vector<HWND> grpBright, grpCustom, grpStars, grpClock;
 static const wchar_t* Suffix(int id) { return id == ID_BRIGHT || id == ID_CSIZE ? L"%" : id == ID_FADE ? L" s" : L""; }
@@ -842,6 +865,9 @@ static Cfg ControlsCfg() {
     c.starSpeed = SliderPos(ID_STARSPD);
     c.clockSize = SliderPos(ID_CSIZE);
     c.fade = SliderPos(ID_FADE);
+    c.clockSpeed = SliderPos(ID_CSPEED);
+    c.clockColor = std::max(0, (int)SendDlgItemMessageW(hSettings, ID_CCOLOR, CB_GETCURSEL, 0, 0));
+    { std::wstring font = Text(ID_CFONT); if (!font.empty()) c.clockFont = font; }
     c.edge = GetDlgItemInt(hSettings, ID_EDGE, &ok, FALSE);
     c.style = curStyle;
     c.image = Text(ID_PATH);
@@ -849,6 +875,8 @@ static Cfg ControlsCfg() {
     c.fill = Checked(ID_FILL);
     c.clock24 = Checked(ID_CLOCK24);
     c.clockSeconds = Checked(ID_CLOCKSEC);
+    c.clockDate = Checked(ID_CDATE);
+    c.clockMove = Checked(ID_CMOVE);
     c.wake = Checked(ID_WAKE);
     c.media = Checked(ID_MEDIA);
     c.debug = Checked(ID_DEBUG);
@@ -882,7 +910,7 @@ static void UpdateApply() {
     if (!Ready()) return;
     HWND button = GetDlgItem(hSettings, ID_APPLY);
     bool dirty = !(ControlsCfg() == g);
-    if (IsWindowEnabled(button) != dirty) EnableWindow(button, dirty);
+    if ((IsWindowEnabled(button) != FALSE) != dirty) EnableWindow(button, dirty);
     InvalidateRect(button, nullptr, FALSE);
 }
 
@@ -917,6 +945,13 @@ static void FillControls() {
     SetSlider(ID_STARSPD, g.starSpeed);
     SetSlider(ID_CSIZE, g.clockSize);
     SetSlider(ID_FADE, g.fade);
+    SetSlider(ID_CSPEED, g.clockSpeed);
+    SendDlgItemMessageW(hSettings, ID_CCOLOR, CB_SETCURSEL, g.clockColor, 0);
+    {
+        LRESULT at = SendDlgItemMessageW(hSettings, ID_CFONT, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)g.clockFont.c_str());
+        if (at == CB_ERR) at = SendDlgItemMessageW(hSettings, ID_CFONT, CB_ADDSTRING, 0, (LPARAM)g.clockFont.c_str());
+        SendDlgItemMessageW(hSettings, ID_CFONT, CB_SETCURSEL, at, 0);
+    }
     SetDlgItemInt(hSettings, ID_EDGE, g.edge, FALSE);
     SetDlgItemTextW(hSettings, ID_PATH, g.image.c_str());
     SetDlgItemTextW(hSettings, ID_HOTKEY, g.hotkey.c_str());
@@ -926,6 +961,8 @@ static void FillControls() {
     SetCheck(ID_FILL, g.fill);
     SetCheck(ID_CLOCK24, g.clock24);
     SetCheck(ID_CLOCKSEC, g.clockSeconds);
+    SetCheck(ID_CDATE, g.clockDate);
+    SetCheck(ID_CMOVE, g.clockMove);
     SetCheck(ID_WAKE, g.wake);
     SetCheck(ID_MEDIA, g.media);
     SetCheck(ID_DEBUG, g.debug);
@@ -1097,7 +1134,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         std::vector<Mon> monitors = Monitors();
         int y = 310;
         for (size_t i = 0; i < monitors.size(); ++i, y += 30) checkbox(monitors[i].label.c_str(), 24, y, 330, ID_MONITOR + (int)i);
-        int bottom = max(608, y + 20);
+        int bottom = max(620, y + 20);
 
         // Right column: options for the selected style share one area
         heading(L"SCREEN SAVER", 384, 20);
@@ -1111,19 +1148,35 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         slider(grpCustom, L"Drift speed:", 222, ID_SPEED, 1, 100);
         slider(grpStars, L"Star count:", 132, ID_STARS, 20, 600);
         slider(grpStars, L"Star speed:", 166, ID_STARSPD, 10, 200);
-        grpClock.push_back(checkbox(L"24-hour clock", 384, 132, 312, ID_CLOCK24));
-        grpClock.push_back(checkbox(L"Show seconds", 384, 160, 312, ID_CLOCKSEC));
+        grpClock.push_back(checkbox(L"24-hour clock", 384, 132, 150, ID_CLOCK24));
+        grpClock.push_back(checkbox(L"Show seconds", 540, 132, 156, ID_CLOCKSEC));
+        grpClock.push_back(checkbox(L"Show date", 384, 160, 150, ID_CDATE));
+        grpClock.push_back(checkbox(L"Move around", 540, 160, 156, ID_CMOVE));
         slider(grpClock, L"Size:", 190, ID_CSIZE, 40, 250);
+        slider(grpClock, L"Move speed:", 220, ID_CSPEED, 1, 100);
+        auto combo = [&](int x, int cy, int w, int id) {
+            HWND box = child(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, x, cy, w, 200, id);
+            SetWindowTheme(box, L"DarkMode_CFD", nullptr);
+            grpClock.push_back(box);
+            return box;
+        };
+        HWND fontBox = combo(384, 250, 150, ID_CFONT);
+        for (const wchar_t* f : {L"Segoe UI", L"Segoe UI Light", L"Bahnschrift", L"Cascadia Mono", L"Consolas", L"Arial",
+                                 L"Georgia", L"Times New Roman", L"Courier New"})
+            SendMessageW(fontBox, CB_ADDSTRING, 0, (LPARAM)f);
+        HWND colorBox = combo(540, 250, 156, ID_CCOLOR);
+        for (const wchar_t* n : {L"Soft blue-gray", L"White", L"Blue", L"Green", L"Amber", L"Red", L"Purple"})
+            SendMessageW(colorBox, CB_ADDSTRING, 0, (LPARAM)n);
         std::vector<HWND> always;
-        slider(always, L"Fade in:", 266, ID_FADE, 0, 10);
-        label(L"Toggle hotkey:", 384, 304, 100);
-        edit(490, 300, 100, ID_HOTKEY);
-        label(L"e.g. Ctrl+Alt+O", 598, 304, 100, 20, ID_GRAY);
-        heading(L"LIVE PREVIEW", 384, 340);
-        child(L"PixelWardPreview", L"", 0, 384, 366, 312, 130, ID_PREVIEW);
-        label(L"", 384, 502, 312, 38, ID_RISK);
+        slider(always, L"Fade in:", 290, ID_FADE, 0, 10);
+        label(L"Toggle hotkey:", 384, 330, 100);
+        edit(490, 326, 100, ID_HOTKEY);
+        label(L"e.g. Ctrl+Alt+O", 598, 330, 100, 20, ID_GRAY);
+        heading(L"LIVE PREVIEW", 384, 364);
+        child(L"PixelWardPreview", L"", 0, 384, 390, 312, 110, ID_PREVIEW);
+        label(L"", 384, 506, 312, 38, ID_RISK);
         label(L"Use at your own risk: burn-in scores are estimates, not guarantees. The authors accept no responsibility "
-              L"for panel damage.", 384, 546, 312, 44, ID_GRAY);
+              L"for panel damage.", 384, 550, 312, 44, ID_GRAY);
 
         // Bottom row
         push(L"Apply", 24, bottom, 84, 36, ID_APPLY);
@@ -1140,6 +1193,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         FillControls();
         return 0;
     }
+    case WM_CTLCOLORLISTBOX:
     case WM_CTLCOLOREDIT:
         SetTextColor((HDC)wp, TEXTC);
         SetBkColor((HDC)wp, PANEL);
@@ -1154,7 +1208,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_HSCROLL:
         {
             int id = GetDlgCtrlID((HWND)lp);
-            if (id >= ID_BRIGHT && id <= ID_FADE && SendMessageW((HWND)lp, TBM_GETRANGEMAX, 0, 0) > 0) {
+            if (id >= ID_BRIGHT && id <= ID_CCOLOR && SendMessageW((HWND)lp, TBM_GETRANGEMAX, 0, 0) > 0) {
                 SetDlgItemTextW(hwnd, id + 1, (std::to_wstring(SliderPos(id)) + Suffix(id)).c_str());
                 if (id == ID_BRIGHT) SetTimer(hwnd, 1, 200, nullptr);
             }
@@ -1296,7 +1350,7 @@ static int SelfTest(const wchar_t* report) {
     int a[3], b[3];
     check(ParseVersion("1.2.10", a) && ParseVersion("1.10.0", b) && std::lexicographical_compare(a, a + 3, b, b + 3), "version order");
     Cfg c;
-    c.idle = 77; c.style = 2; c.brightness = 33; c.driftSpeed = 55; c.starCount = 250; c.clock24 = false; c.fade = 3; c.edge = 4; c.wake = false; c.fill = true; c.drift = false; c.image = L"C:\\x ; y\\\x661f.png"; c.hotkey = L"Ctrl+Shift+F9";
+    c.idle = 77; c.style = 2; c.brightness = 33; c.driftSpeed = 55; c.starCount = 250; c.clock24 = false; c.fade = 3; c.edge = 4; c.wake = false; c.fill = true; c.clockFont = L"Consolas"; c.clockColor = 3; c.clockDate = true; c.clockMove = false; c.clockSpeed = 44; c.drift = false; c.image = L"C:\\x ; y\\\x661f.png"; c.hotkey = L"Ctrl+Shift+F9";
     std::vector<Mon> monitors = Monitors();
     check(!monitors.empty(), "monitors found");
     if (!monitors.empty()) c.off.push_back(monitors[0].name);
@@ -1304,7 +1358,8 @@ static int SelfTest(const wchar_t* report) {
     Cfg loaded;
     LoadConfig(loaded);
     check(loaded.idle == 77 && loaded.driftSpeed == 55 && loaded.starCount == 250 && !loaded.clock24 && loaded.fade == 3 && loaded.edge == 4 &&
-          !loaded.wake && loaded.fill && loaded.style == 2 && loaded.brightness == 33 && !loaded.drift && loaded.image == c.image &&
+          !loaded.wake && loaded.fill && loaded.clockFont == L"Consolas" && loaded.clockColor == 3 && loaded.clockDate &&
+          !loaded.clockMove && loaded.clockSpeed == 44 && loaded.style == 2 && loaded.brightness == 33 && !loaded.drift && loaded.image == c.image &&
           loaded.hotkey == c.hotkey && loaded.off == c.off, "config round trip");
     for (int white = 1; white >= 0; --white) {
         Bitmap bitmap(50, 50, PixelFormat32bppARGB);

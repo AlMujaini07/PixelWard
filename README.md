@@ -16,7 +16,7 @@ is a visual overlay, not a lock screen.
 - Global hotkey to start or stop the saver (default `Ctrl+Alt+O`)
 - Burn-in risk estimate for custom images, with a suggested safer brightness
 - Per-style options: brightness for every style; custom images get fill-to-screen, drift and drift
-  speed; starfield gets star count and speed; the clock gets 12/24-hour, seconds and size
+  speed; starfield gets star count and speed; the clock gets 12/24-hour, seconds, date, font, color, size, and a move speed (or stay centered)
 - Fade-in time, and edge compensation (extra pixels past the screen edge for panels with pixel shift)
 - Tray icon: click to start or stop, right-click for style, settings and updates
 - Start with Windows / at login
