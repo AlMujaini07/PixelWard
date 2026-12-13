@@ -82,7 +82,9 @@ bool inhibited() {
         .toBool();
 }
 
-bool parseStreams(const QString& text) {
+AudioInfo parseAudio(const QString& text) {
+    AudioInfo info;
+    static const QRegularExpression pidPattern(QStringLiteral("application\\.process\\.id\\s*=\\s*\"(\\d+)\""));
     const QStringList blocks = text.split(QStringLiteral("Sink Input #"));
     for (int i = 1; i < blocks.size(); ++i) {
         QMap<QString, QString> fields;
@@ -91,14 +93,24 @@ bool parseStreams(const QString& text) {
             const int at = line.indexOf(QStringLiteral(": "));
             if (at >= 0) fields[line.left(at)] = line.mid(at + 2);
         }
-        if (fields.value(QStringLiteral("Corked")) == QStringLiteral("no") &&
-            fields.value(QStringLiteral("Mute")) == QStringLiteral("no"))
-            return true;
+        if (fields.value(QStringLiteral("Corked")) != QStringLiteral("no") ||
+            fields.value(QStringLiteral("Mute")) != QStringLiteral("no"))
+            continue;
+        info.playing = true;
+        const QRegularExpressionMatch found = pidPattern.match(blocks[i]);
+        if (!found.hasMatch()) {
+            info.unknown = true;
+            continue;
+        }
+        const unsigned pid = found.captured(1).toUInt();
+        if (!info.pids.contains(pid)) info.pids << pid;
     }
-    return false;
+    return info;
 }
 
-bool audioPlaying() {
+bool parseStreams(const QString& text) { return parseAudio(text).playing; }
+
+static QString pactlOutput() {
     QProcess process;
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     environment.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
@@ -107,15 +119,131 @@ bool audioPlaying() {
     if (!process.waitForFinished(400) || process.exitCode() != 0) {
         process.kill();
         process.waitForFinished(100);
-        return false;
+        return QString();
     }
-    return parseStreams(QString::fromUtf8(process.readAllStandardOutput()));
+    return QString::fromUtf8(process.readAllStandardOutput());
+}
+
+AudioInfo audioInfo() { return parseAudio(pactlOutput()); }
+bool audioPlaying() { return audioInfo().playing; }
+
+QString exeOf(unsigned pid) { return QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(pid)); }
+
+QString screenAtNative(const QPoint& point) {
+    for (QScreen* screen : QApplication::screens()) {
+        const QRect g = screen->geometry();
+        const qreal ratio = screen->devicePixelRatio();
+        if (QRect(g.topLeft(), QSize(int(g.width() * ratio), int(g.height() * ratio))).contains(point)) return screen->name();
+    }
+    return QString();
+}
+
+static QVariant dbusProperty(const QDBusConnection& bus, const QString& service, const QString& path, const QString& iface,
+                             const QString& name) {
+    QDBusMessage message = QDBusMessage::createMethodCall(service, path, QStringLiteral("org.freedesktop.DBus.Properties"),
+                                                          QStringLiteral("Get"));
+    message.setArguments({iface, name});
+    message.setAutoStartService(false);
+    const QDBusMessage reply = bus.call(message, QDBus::Block, 200);
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) return {};
+    QVariant value = reply.arguments().first();
+    if (value.userType() == qMetaTypeId<QDBusVariant>()) value = value.value<QDBusVariant>().variant();
+    return value;
+}
+
+bool sessionLocked() {
+    static double checked = -10;
+    static bool last = false;
+    static QElapsedTimer clock;
+    if (!clock.isValid()) clock.start();
+    const double now = clock.elapsed() / 1000.0;
+    if (now - checked < 2) return last;
+    checked = now;
+    last = false;
+    struct Saver { const char *service, *path; };
+    for (const Saver& s : {Saver{"org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"},
+                           Saver{"org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"},
+                           Saver{"org.freedesktop.ScreenSaver", "/ScreenSaver"},
+                           Saver{"org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"}}) {
+        if (dbusQuery(QString::fromLatin1(s.service), QString::fromLatin1(s.path), QString::fromLatin1(s.service), QStringLiteral("GetActive")).toBool()) {
+            last = true;
+            return last;
+        }
+    }
+    last = dbusProperty(QDBusConnection::systemBus(), QStringLiteral("org.freedesktop.login1"),
+                        QStringLiteral("/org/freedesktop/login1/session/auto"), QStringLiteral("org.freedesktop.login1.Session"),
+                        QStringLiteral("LockedHint")).toBool();
+    return last;
+}
+
+bool remoteSession() {
+    if (!qEnvironmentVariable("XRDP_SESSION").isEmpty() || !qEnvironmentVariable("SSH_CONNECTION").isEmpty()) return true;
+    const QString display = qEnvironmentVariable("DISPLAY");
+    return !display.isEmpty() && !display.startsWith(':');   // "host:0" is a remote X display
 }
 
 bool mediaPlaying() {
     const bool found = mprisPlaying() || inhibited() || audioPlaying();
     logLine(QStringLiteral("media check: %1").arg(found ? QStringLiteral("true") : QStringLiteral("false")));
     return found;
+}
+
+MediaInfo mediaInfo() {
+    MediaInfo info;
+    const bool mpris = mprisPlaying();
+    const AudioInfo audio = audioInfo();
+    info.playing = mpris || audio.playing;
+    if (!info.playing) return info;
+    // MPRIS players have no window we can match, so without an audio stream the answer is "somewhere".
+    info.unattributed = audio.playing ? audio.unknown : true;
+    if (audio.playing) {
+        const std::vector<ClientWindow> windows = x11Windows();
+        QHash<unsigned, QString> exes;
+        auto exe = [&](unsigned pid) {
+            if (!exes.contains(pid)) exes[pid] = exeOf(pid);
+            return exes[pid];
+        };
+        for (unsigned pid : audio.pids) {
+            bool found = false;
+            const QString program = exe(pid);
+            for (const ClientWindow& w : windows) {
+                if (program.isEmpty() || exe(w.pid) != program) continue;
+                const QString name = screenAtNative(w.rect.center());
+                if (name.isEmpty()) continue;
+                found = true;
+                if (!info.screens.contains(name)) info.screens << name;
+            }
+            if (!found) info.unattributed = true;
+        }
+    }
+    return info;
+}
+
+FullscreenInfo fullscreenInfo() {
+    FullscreenInfo info;
+    const unsigned self = unsigned(QCoreApplication::applicationPid());
+    for (const ClientWindow& w : x11Windows()) {
+        if (!w.fullscreen || w.pid == self) continue;   // our own saver windows are fullscreen too
+        const QString name = screenAtNative(w.rect.center());
+        if (!name.isEmpty() && !info.screens.contains(name)) info.screens << name;
+    }
+    return info;
+}
+
+bool isBlocked(const State& s, const Blockers& b, const QString& screen) {
+    if (b.all || b.fullscreen.all) return true;
+    const bool each = s.perMonitor;
+    if (s.media && b.media.playing && (!(each && s.perMonitorAudio) || b.media.unattributed || b.media.screens.contains(screen))) return true;
+    if (s.media && b.wake && (!each || screen == b.foreground)) return true;
+    if (!b.fullscreen.screens.isEmpty() && (!each || b.fullscreen.screens.contains(screen))) return true;
+    return false;
+}
+
+QStringList attributeInput(bool moved, bool typed, const QString& cursor, const QString& focus) {
+    QStringList out;
+    if (moved || typed) out << cursor;
+    if (typed && !moved && !focus.isEmpty() && focus != cursor) out << focus;
+    return out;
 }
 
 double MutterIdle::seconds() {
@@ -285,6 +413,17 @@ void Updater::check() {
         [this](const QByteArray& data, bool ok, bool missing) { listed(data, ok, missing); });
 }
 
+void Updater::checkQuiet(std::function<void(const QString&)> found) {
+    if (busy || !QFile::exists(QStringLiteral("/var/lib/dpkg/info/pixelward.list"))) return;
+    busy = true;
+    get(releasesBase() + QStringLiteral("/latest/download/SHA256SUMS"), 65536,
+        [this, found](const QByteArray& data, bool ok, bool) {
+            busy = false;
+            Sums sums;
+            if (ok && parseSums(QString::fromUtf8(data), &sums) && versionKey(sums.version) > versionKey(kVersion)) found(sums.version);
+        });
+}
+
 void Updater::finish(const QString& text) {
     busy = false;
     if (text.isEmpty()) return;
@@ -362,27 +501,39 @@ void Updater::installPackage(const QString& path, const QString& folder) {
 
 // ------------------------------------------------------------------ saver window
 
-Overlay::Overlay(QScreen* screen, const QString& style, int brightness, bool drift, std::function<void()> stop)
-    : QWidget(nullptr, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool), stopFn(std::move(stop)),
-      styleName(style), brightness(brightness), drift(drift) {
+static const QColor kClockColors[] = {QColor(90, 96, 108), QColor(200, 200, 205), QColor(70, 120, 200), QColor(70, 170, 100),
+                                      QColor(200, 150, 50), QColor(190, 70, 70), QColor(150, 100, 190)};
+
+Overlay::Overlay(QScreen* screen, const State& look, std::function<void()> stop)
+    : QWidget(nullptr, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool), screenName(screen->name()),
+      stopFn(std::move(stop)), look(look) {
     setAttribute(Qt::WA_OpaquePaintEvent);
+    setAttribute(Qt::WA_ShowWithoutActivating);
     setCursor(Qt::BlankCursor);
-    setGeometry(screen->geometry());
+    QRect area = screen->geometry();
+    if (look.edge > 0) {   // reach past the panel edge for displays with pixel shift
+        area.adjust(-look.edge, -look.edge, look.edge, look.edge);
+        setWindowFlag(Qt::X11BypassWindowManagerHint);
+    }
+    setGeometry(area);
     winId();
     windowHandle()->setScreen(screen);
     std::mt19937 random{std::random_device{}()};
     std::uniform_real_distribution<double> unit(0, 1), speed(.015, .09);
-    for (int i = 0; i < 180; ++i) stars.push_back({unit(random), unit(random), speed(random)});
+    for (int i = 0; i < 600; ++i) stars.push_back({unit(random), unit(random), speed(random)});
     clock.start();
     timer = new QTimer(this);
+    const bool animated = look.style == QStringLiteral("Starfield") || look.style == QStringLiteral("Clock") ||
+                          (look.style == QStringLiteral("Custom") && look.drift);
     connect(timer, &QTimer::timeout, this, [this] { update(); });
-    if (style != QStringLiteral("Black") && (style != QStringLiteral("Custom") || drift))
-        timer->start(style == QStringLiteral("Starfield") ? 40 : 100);
+    if (animated || (look.fade > 0 && look.style != QStringLiteral("Black")))
+        timer->start(look.style == QStringLiteral("Starfield") ? 40 : (look.fade > 0 && !animated) ? 33 : 100);
 }
 
 void Overlay::frame(const QPixmap& pixmap) {
     if (pixmap.isNull()) return;
-    image = pixmap.scaled(size() * (drift ? .90 : 1.0), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    image = look.fill ? pixmap.scaled(size(), Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation)
+                      : pixmap.scaled(size() * (look.drift ? .90 : 1.0), Qt::KeepAspectRatio, Qt::SmoothTransformation);
     update();
 }
 
@@ -398,24 +549,44 @@ void Overlay::paintEvent(QPaintEvent*) {
     p.fillRect(rect(), Qt::black);
     const double t = clock.elapsed() / 1000.0;
     const int w = width(), h = height();
+    const bool black = look.style == QStringLiteral("Black");
+    // Brightness applies to every style; the fade ramps it up from black.
+    if (!black) p.setOpacity((look.brightness / 100.0) * (look.fade > 0 ? std::min(1.0, t / look.fade) : 1.0));
     auto bounce = [&](double room, double speed) { return int(room * std::abs(std::fmod(t * speed + .5, 2.0) - 1)); };
-    if (styleName == QStringLiteral("Starfield")) {
-        for (const Star& star : stars) {
+    if (look.style == QStringLiteral("Starfield")) {
+        const double factor = look.starSpeed / 50.0;
+        const int count = std::min<int>(look.starCount, int(stars.size()));
+        for (int i = 0; i < count; ++i) {
+            const Star& star = stars[i];
             const int size = star.speed > .06 ? 2 : 1;
-            p.fillRect(int(w * star.x), int(h * std::fmod(star.y + star.speed * t, 1.0)), size, size, QColor(75, 90, 110));
+            p.fillRect(int(w * star.x), int(h * std::fmod(star.y + star.speed * factor * t, 1.0)), size, size, QColor(150, 180, 220));
         }
-    } else if (styleName == QStringLiteral("Clock")) {
-        QFont font(QStringLiteral("Sans"));
-        font.setPixelSize(std::max(12, std::min(w, h) / 12));
+    } else if (look.style == QStringLiteral("Clock")) {
+        QFont font(look.clockFont);
+        font.setPixelSize(std::max(12, int(std::min(w, h) / 12.0 * look.clockSize / 100.0)));
         p.setFont(font);
-        p.setPen(QColor(90, 96, 108));
-        const QString text = QTime::currentTime().toString(QStringLiteral("HH:mm:ss"));
-        const QFontMetrics metrics = p.fontMetrics();
-        p.drawText(bounce(w - metrics.horizontalAdvance(text), .04), bounce(h - metrics.height(), .06) + metrics.ascent(), text);
-    } else if (styleName == QStringLiteral("Custom")) {
-        p.setOpacity(brightness / 100.0);
+        p.setPen(kClockColors[std::clamp(look.clockColor, 0, 6)]);
+        const QString format = look.clock24 ? (look.clockSeconds ? QStringLiteral("HH:mm:ss") : QStringLiteral("HH:mm"))
+                                            : (look.clockSeconds ? QStringLiteral("h:mm:ss AP") : QStringLiteral("h:mm AP"));
+        const QString text = QTime::currentTime().toString(format);
+        const QString date = look.clockDate ? QLocale().toString(QDate::currentDate(), QLocale::LongFormat) : QString();
+        QFont small = font;
+        small.setPixelSize(std::max(10, font.pixelSize() / 3));
+        const QFontMetrics big(font), little(small);
+        const int boxW = std::max(big.horizontalAdvance(QStringLiteral("00:00:00 PM")), little.horizontalAdvance(date)),
+                  boxH = big.height() + (date.isEmpty() ? 0 : little.height());
+        const double speed = look.clockSpeed / 30.0;
+        const int x = look.clockMove ? bounce(w - boxW, .04 * speed) : (w - boxW) / 2,
+                  y = look.clockMove ? bounce(h - boxH, .06 * speed) : (h - boxH) / 2;
+        p.drawText(x, y + big.ascent(), text);
+        if (!date.isEmpty()) {
+            p.setFont(small);
+            p.drawText(x, y + big.height() + little.ascent(), date);
+        }
+    } else if (look.style == QStringLiteral("Custom")) {
+        const double speed = look.driftSpeed / 30.0;
         const int dx = w - image.width(), dy = h - image.height();
-        p.drawPixmap(drift ? bounce(dx, .014) : dx / 2, drift ? bounce(dy, .019) : dy / 2, image);
+        p.drawPixmap(look.drift ? bounce(dx, .014 * speed) : dx / 2, look.drift ? bounce(dy, .019 * speed) : dy / 2, image);
     }
 }
 
@@ -430,6 +601,7 @@ Settings::Settings() {
     debounce->setSingleShot(true);
     connect(debounce, &QTimer::timeout, this, &Settings::analyze);
     if (QApplication::platformName() == QStringLiteral("xcb") && qgetenv("XDG_SESSION_TYPE") != "wayland") {
+        x11 = true;
         shortcut = new Shortcut(this);
         connect(shortcut, &Shortcut::triggered, this, &Settings::toggle);
         auto x = std::make_unique<XIdle>();
@@ -452,6 +624,23 @@ Settings::Settings() {
     media->setChecked(store.value(QStringLiteral("media"), true).toBool());
     media->setEnabled(bool(idle));
     form->addRow(media);
+    skipFullscreen = new QCheckBox(QStringLiteral("Stay off during fullscreen apps"));
+    skipFullscreen->setChecked(store.value(QStringLiteral("skipFullscreen"), true).toBool());
+    skipFullscreen->setEnabled(x11);
+    form->addRow(skipFullscreen);
+    perMonitor = new QCheckBox(QStringLiteral("Independent idle timer for each monitor"));
+    perMonitor->setChecked(store.value(QStringLiteral("perMonitor"), false).toBool());
+    perMonitor->setEnabled(x11 && bool(idle));
+    if (!perMonitor->isEnabled()) perMonitor->setToolTip(QStringLiteral("Needs an X11 session."));
+    form->addRow(perMonitor);
+    perMonitorAudio = new QCheckBox(QStringLiteral("Detect audio per monitor"));
+    perMonitorAudio->setChecked(store.value(QStringLiteral("perMonitorAudio"), false).toBool());
+    perMonitorAudio->setEnabled(perMonitor->isEnabled() && perMonitor->isChecked());
+    connect(perMonitor, &QCheckBox::toggled, perMonitorAudio, [this](bool on) { perMonitorAudio->setEnabled(on && perMonitor->isEnabled()); });
+    form->addRow(perMonitorAudio);
+    autoUpdate = new QCheckBox(QStringLiteral("Check for updates automatically"));
+    autoUpdate->setChecked(store.value(QStringLiteral("autoUpdate"), true).toBool());
+    form->addRow(autoUpdate);
     startup = new QCheckBox(QStringLiteral("Start PixelWard at login"));
     startup->setChecked(QFile::exists(autostartPath()));
     form->addRow(startup);
@@ -477,25 +666,80 @@ Settings::Settings() {
         label->setTextInteractionFlags(Qt::TextSelectableByMouse);
         form->addRow(label);
     }
+    auto spin = [&](const QString& key, int lo, int hi, int fallback, const QString& suffix) {
+        auto* box = new QSpinBox;
+        box->setRange(lo, hi);
+        box->setSuffix(suffix);
+        box->setValue(std::clamp(store.value(key, fallback).toInt(), lo, hi));
+        return box;
+    };
+    auto check = [&](const QString& text, const QString& key, bool fallback) {
+        auto* box = new QCheckBox(text);
+        box->setChecked(store.value(key, fallback).toBool());
+        return box;
+    };
     styleBox = new QComboBox;
     styleBox->addItems(kStyles);
     styleBox->setCurrentText(store.value(QStringLiteral("style"), QStringLiteral("Black")).toString());
     form->addRow(QStringLiteral("Screen saver"), styleBox);
+    light = spin(QStringLiteral("brightness"), 1, 100, 50, QStringLiteral("%"));
+    form->addRow(QStringLiteral("Brightness"), light);
+    fade = spin(QStringLiteral("fade"), 0, 10, 0, QStringLiteral(" seconds"));
+    form->addRow(QStringLiteral("Fade in"), fade);
+    edge = spin(QStringLiteral("edge"), 0, 32, 0, QStringLiteral(" px"));
+    edge->setToolTip(QStringLiteral("Extra pixels past the screen edge, for panels with pixel shift."));
+    form->addRow(QStringLiteral("Edge compensation"), edge);
+
+    starPanel = new QWidget;
+    auto* starForm = new QFormLayout(starPanel);
+    starForm->setContentsMargins(0, 0, 0, 0);
+    starCount = spin(QStringLiteral("starCount"), 20, 600, 180, QString());
+    starSpeed = spin(QStringLiteral("starSpeed"), 10, 200, 50, QString());
+    starForm->addRow(QStringLiteral("Star count"), starCount);
+    starForm->addRow(QStringLiteral("Star speed"), starSpeed);
+    form->addRow(starPanel);
+
+    clockPanel = new QWidget;
+    auto* clockForm = new QFormLayout(clockPanel);
+    clockForm->setContentsMargins(0, 0, 0, 0);
+    clock24 = check(QStringLiteral("24-hour clock"), QStringLiteral("clock24"), true);
+    clockSeconds = check(QStringLiteral("Show seconds"), QStringLiteral("clockSeconds"), true);
+    clockDate = check(QStringLiteral("Show date"), QStringLiteral("clockDate"), false);
+    clockMove = check(QStringLiteral("Move around"), QStringLiteral("clockMove"), true);
+    clockSize = spin(QStringLiteral("clockSize"), 40, 250, 100, QStringLiteral("%"));
+    clockSpeed = spin(QStringLiteral("clockSpeed"), 1, 100, 30, QString());
+    clockFont = new QFontComboBox;
+    clockFont->setCurrentFont(QFont(store.value(QStringLiteral("clockFont"), QStringLiteral("Sans")).toString()));
+    clockColor = new QComboBox;
+    clockColor->addItems({QStringLiteral("Soft blue-gray"), QStringLiteral("White"), QStringLiteral("Blue"), QStringLiteral("Green"),
+                          QStringLiteral("Amber"), QStringLiteral("Red"), QStringLiteral("Purple")});
+    clockColor->setCurrentIndex(std::clamp(store.value(QStringLiteral("clockColor"), 0).toInt(), 0, 6));
+    for (QCheckBox* box : {clock24, clockSeconds, clockDate, clockMove}) clockForm->addRow(box);
+    clockForm->addRow(QStringLiteral("Clock size"), clockSize);
+    clockForm->addRow(QStringLiteral("Move speed"), clockSpeed);
+    clockForm->addRow(QStringLiteral("Font"), clockFont);
+    clockForm->addRow(QStringLiteral("Color"), clockColor);
+    form->addRow(clockPanel);
+
+    customPanel = new QWidget;
+    auto* customForm = new QFormLayout(customPanel);
+    customForm->setContentsMargins(0, 0, 0, 0);
     auto* imageRow = new QHBoxLayout;
     path = new QLineEdit(store.value(QStringLiteral("path"), QString()).toString());
+    path->setAccessibleName(QStringLiteral("Image or GIF file"));
     browse = new QPushButton(QString::fromUtf8("Browse…"));
+    browse->setAccessibleName(QStringLiteral("Browse for an image or GIF"));
     connect(browse, &QPushButton::clicked, this, &Settings::choose);
     imageRow->addWidget(path);
     imageRow->addWidget(browse);
-    form->addRow(QStringLiteral("Image / GIF"), imageRow);
-    light = new QSpinBox;
-    light->setRange(1, 100);
-    light->setSuffix(QStringLiteral("%"));
-    light->setValue(store.value(QStringLiteral("brightness"), 50).toInt());
-    form->addRow(QStringLiteral("Brightness"), light);
-    drift = new QCheckBox(QStringLiteral("Slowly drift the image"));
-    drift->setChecked(store.value(QStringLiteral("drift"), true).toBool());
-    form->addRow(drift);
+    customForm->addRow(QStringLiteral("Image / GIF"), imageRow);
+    fill = check(QStringLiteral("Fill the screen (crop to fit)"), QStringLiteral("fill"), false);
+    customForm->addRow(fill);
+    drift = check(QStringLiteral("Slowly drift the image"), QStringLiteral("drift"), true);
+    customForm->addRow(drift);
+    driftSpeed = spin(QStringLiteral("driftSpeed"), 1, 100, 30, QString());
+    customForm->addRow(QStringLiteral("Drift speed"), driftSpeed);
+    form->addRow(customPanel);
     risk = new QLabel;
     risk->setWordWrap(true);
     form->addRow(risk);
@@ -554,6 +798,11 @@ Settings::Settings() {
         tray->show();
         form->addRow(new QLabel(QStringLiteral("Close to keep running in the system tray.")));
     }
+    timeout->setAccessibleName(QStringLiteral("Idle timeout"));
+    light->setAccessibleName(QStringLiteral("Brightness"));
+    hotkey->setAccessibleName(QStringLiteral("Toggle hotkey"));
+    hotkey->setAccessibleDescription(QStringLiteral("Press the key combination that starts or stops the screen saver"));
+    risk->setAccessibleName(QStringLiteral("Burn-in risk"));
     saved = values();
     screens();
     auto changedSlot = [this] { changed(); };
@@ -565,6 +814,12 @@ Settings::Settings() {
     connect(path, &QLineEdit::textChanged, this, changedSlot);
     connect(light, QOverload<int>::of(&QSpinBox::valueChanged), this, changedSlot);
     connect(drift, &QCheckBox::toggled, this, changedSlot);
+    for (QSpinBox* box : {starCount, starSpeed, clockSize, clockSpeed, driftSpeed, fade, edge})
+        connect(box, QOverload<int>::of(&QSpinBox::valueChanged), this, changedSlot);
+    for (QCheckBox* box : {clock24, clockSeconds, clockDate, clockMove, fill, perMonitor, perMonitorAudio, skipFullscreen, autoUpdate})
+        connect(box, &QCheckBox::toggled, this, changedSlot);
+    connect(clockFont, &QFontComboBox::currentFontChanged, this, [this](const QFont&) { changed(); });
+    connect(clockColor, QOverload<int>::of(&QComboBox::currentIndexChanged), this, changedSlot);
     connect(qApp, &QGuiApplication::screenAdded, this, [this] { screens(); });
     connect(qApp, &QGuiApplication::screenRemoved, this, [this] { screens(); });
     connect(qApp, &QCoreApplication::aboutToQuit, this, [this] { finishAnalysis(); });
@@ -574,6 +829,27 @@ Settings::Settings() {
     poll = new QTimer(this);
     connect(poll, &QTimer::timeout, this, [this] { tick(); });
     poll->start(500);
+    lastPos = QCursor::pos();
+    // Look for a newer version a minute after start and then about once a day.
+    auto* updateTimer = new QTimer(this);
+    connect(updateTimer, &QTimer::timeout, this, [this] { checkForUpdate(); });
+    updateTimer->start(3600 * 1000);
+    QTimer::singleShot(60 * 1000, this, [this] { checkForUpdate(); });
+}
+
+void Settings::checkForUpdate() {
+    if (!saved.autoUpdate || !qEnvironmentVariableIsEmpty("PIXELWARD_NO_AUTOUPDATE")) return;
+    const qint64 last = store.value(QStringLiteral("lastUpdateCheck"), 0).toLongLong();
+    const qint64 current = QDateTime::currentSecsSinceEpoch();
+    if (current - last < 24 * 3600) return;
+    store.setValue(QStringLiteral("lastUpdateCheck"), current);
+    store.sync();
+    updates->checkQuiet([this](const QString& version) {
+        logLine(QStringLiteral("update available: ") + version);
+        if (tray->isVisible())
+            tray->showMessage(QStringLiteral("PixelWard update"),
+                              QStringLiteral("PixelWard %1 is available. Open Settings and choose Check for updates.").arg(version));
+    });
 }
 
 Settings::~Settings() {
@@ -665,6 +941,24 @@ State Settings::values() const {
     v.path = path->text();
     v.brightness = light->value();
     v.drift = drift->isChecked();
+    v.driftSpeed = driftSpeed->value();
+    v.starCount = starCount->value();
+    v.starSpeed = starSpeed->value();
+    v.clockSize = clockSize->value();
+    v.clockSpeed = clockSpeed->value();
+    v.clockColor = clockColor->currentIndex();
+    v.fade = fade->value();
+    v.edge = edge->value();
+    v.fill = fill->isChecked();
+    v.clock24 = clock24->isChecked();
+    v.clockSeconds = clockSeconds->isChecked();
+    v.clockDate = clockDate->isChecked();
+    v.clockMove = clockMove->isChecked();
+    v.clockFont = clockFont->currentFont().family();
+    v.perMonitor = perMonitor->isChecked();
+    v.perMonitorAudio = perMonitorAudio->isChecked();
+    v.skipFullscreen = skipFullscreen->isChecked();
+    v.autoUpdate = autoUpdate->isChecked();
     for (auto it = boxes.cbegin(); it != boxes.cend(); ++it) v.screens[it.key()] = it.value()->isChecked();
     return v;
 }
@@ -672,9 +966,18 @@ State Settings::values() const {
 void Settings::changed() {
     const State v = values();
     const bool custom = v.style == QStringLiteral("Custom");
-    for (QWidget* w : {static_cast<QWidget*>(path), static_cast<QWidget*>(browse), static_cast<QWidget*>(light),
-                       static_cast<QWidget*>(drift)})
+    for (QWidget* w : {static_cast<QWidget*>(path), static_cast<QWidget*>(browse), static_cast<QWidget*>(drift)})
         w->setEnabled(custom);
+    const bool visible = v.style != QStringLiteral("Black");
+    light->setEnabled(visible);
+    fade->setEnabled(visible);
+    const bool wasStar = starPanel->isVisibleTo(this), wasClock = clockPanel->isVisibleTo(this), wasCustom = customPanel->isVisibleTo(this);
+    starPanel->setVisible(v.style == QStringLiteral("Starfield"));
+    clockPanel->setVisible(v.style == QStringLiteral("Clock"));
+    customPanel->setVisible(custom);
+    if (isVisible() && (wasStar != starPanel->isVisibleTo(this) || wasClock != clockPanel->isVisibleTo(this) ||
+                        wasCustom != customPanel->isVisibleTo(this)))
+        QTimer::singleShot(0, this, [this] { adjustSize(); });
     applyButton->setEnabled(v != saved);
     if (styleActions.contains(saved.style)) styleActions[saved.style]->setChecked(true);
     bool any = false;
@@ -757,6 +1060,24 @@ void Settings::save() {
     store.setValue(QStringLiteral("path"), v.path);
     store.setValue(QStringLiteral("brightness"), v.brightness);
     store.setValue(QStringLiteral("drift"), v.drift);
+    store.setValue(QStringLiteral("driftSpeed"), v.driftSpeed);
+    store.setValue(QStringLiteral("starCount"), v.starCount);
+    store.setValue(QStringLiteral("starSpeed"), v.starSpeed);
+    store.setValue(QStringLiteral("clockSize"), v.clockSize);
+    store.setValue(QStringLiteral("clockSpeed"), v.clockSpeed);
+    store.setValue(QStringLiteral("clockColor"), v.clockColor);
+    store.setValue(QStringLiteral("clockFont"), v.clockFont);
+    store.setValue(QStringLiteral("clock24"), v.clock24);
+    store.setValue(QStringLiteral("clockSeconds"), v.clockSeconds);
+    store.setValue(QStringLiteral("clockDate"), v.clockDate);
+    store.setValue(QStringLiteral("clockMove"), v.clockMove);
+    store.setValue(QStringLiteral("fade"), v.fade);
+    store.setValue(QStringLiteral("edge"), v.edge);
+    store.setValue(QStringLiteral("fill"), v.fill);
+    store.setValue(QStringLiteral("perMonitor"), v.perMonitor);
+    store.setValue(QStringLiteral("perMonitorAudio"), v.perMonitorAudio);
+    store.setValue(QStringLiteral("skipFullscreen"), v.skipFullscreen);
+    store.setValue(QStringLiteral("autoUpdate"), v.autoUpdate);
     for (auto it = v.screens.cbegin(); it != v.screens.cend(); ++it)
         store.setValue(QStringLiteral("screens/") + it.key(), it.value());
     store.sync();
@@ -769,39 +1090,61 @@ void Settings::save() {
     changed();
 }
 
+// Load the still image or start the animation shared by every saver window.
+bool Settings::prepare(const State& v, bool manualStart) {
+    still = QPixmap();
+    if (v.style != QStringLiteral("Custom")) return true;
+    QImageReader reader(v.path);
+    if (reader.supportsAnimation() && reader.canRead()) {
+        movie = new QMovie(v.path, QByteArray(), this);
+        connect(movie, &QMovie::frameChanged, this, [this] { frameChanged(); });
+        connect(movie, &QMovie::finished, movie, &QMovie::start, Qt::QueuedConnection);
+        return true;
+    }
+    still = QPixmap::fromImage(reader.read());
+    if (still.isNull() && manualStart) {
+        warn(QStringLiteral("Select a readable image or GIF."));
+        return false;
+    }
+    return true;
+}
+
+Overlay* Settings::addOverlay(QScreen* screen, const State& v) {
+    const bool single = eachMonitor() && !manual;
+    const QString name = screen->name();
+    auto* window = new Overlay(screen, v, single ? std::function<void()>([this, name] { stopScreen(name); })
+                                                 : std::function<void()>([this] { stop(); }));
+    overlays.append(window);
+    if (v.edge > 0) window->show();
+    else window->showFullScreen();
+    window->shownAt = now();
+    if (movie && !movie->currentPixmap().isNull()) window->frame(movie->currentPixmap());
+    else window->frame(still);
+    return window;
+}
+
+Overlay* Settings::overlayOn(const QString& name) const {
+    for (Overlay* window : overlays)
+        if (window->screenName == name) return window;
+    return nullptr;
+}
+
 void Settings::launch(const State& v, bool manualStart) {
     if (!overlays.isEmpty()) return;
     QList<QScreen*> targets;
     for (QScreen* screen : QApplication::screens())
         if (v.screens.value(screen->name())) targets << screen;
     if (targets.isEmpty()) return;
-    QPixmap image;
-    if (v.style == QStringLiteral("Custom")) {
-        QImageReader reader(v.path);
-        if (reader.supportsAnimation() && reader.canRead()) {
-            movie = new QMovie(v.path, QByteArray(), this);
-            connect(movie, &QMovie::frameChanged, this, [this] { frameChanged(); });
-            connect(movie, &QMovie::finished, movie, &QMovie::start, Qt::QueuedConnection);
-        } else {
-            image = QPixmap::fromImage(reader.read());
-            if (image.isNull() && manualStart) {
-                warn(QStringLiteral("Select a readable image or GIF."));
-                return;
-            }
-        }
-    }
+    manual = manualStart;
+    if (!prepare(v, manualStart)) return;
     QStringList names;
     for (QScreen* screen : targets) {
-        auto* window = new Overlay(screen, v.style, v.brightness, v.drift, [this] { stop(); });
-        overlays.append(window);
-        window->showFullScreen();
-        window->frame(image);
+        addOverlay(screen, v);
         names << screen->name();
     }
     overlays.first()->activateWindow();
     if (movie) movie->start();
     anchor = QCursor::pos();
-    manual = manualStart;
     logLine(QStringLiteral("saver started on %1 (%2)").arg(names.join(QStringLiteral(", ")), manualStart ? QStringLiteral("manual") : QStringLiteral("idle")));
     started = now();
     poll->start(50);
@@ -813,36 +1156,119 @@ void Settings::frameChanged() {
     for (Overlay* window : overlays) window->frame(movie->currentPixmap());
 }
 
-void Settings::stop() {
+void Settings::finishStop() {
     if (movie) {
         movie->stop();
         movie->deleteLater();
         movie = nullptr;
     }
+    logLine(QStringLiteral("saver stopped"));
+    poll->start(500);
+}
+
+void Settings::stop() {
+    const bool wasActive = !overlays.isEmpty();
     for (Overlay* window : overlays) {
         window->hide();
         window->deleteLater();
     }
-    if (!overlays.isEmpty()) {
-        logLine(QStringLiteral("saver stopped"));
-        poll->start(500);
-    }
     overlays.clear();
+    if (wasActive) finishStop();
+    else if (movie) finishStop();
     indicate();
+}
+
+void Settings::stopScreen(const QString& name) {
+    Overlay* window = overlayOn(name);
+    if (!window) return;
+    window->hide();
+    window->deleteLater();
+    overlays.removeAll(window);
+    logLine(QStringLiteral("saver stopped on ") + name);
+    if (overlays.isEmpty()) finishStop();
+    indicate();
+}
+
+QString Settings::focusScreen() const {
+    if (!x11) return QString();
+    bool ok = false;
+    const QPoint center = x11ActiveCenter(&ok);
+    return ok ? screenAtNative(center) : QString();
+}
+
+// Independent idle timers: every screen dims and wakes on its own.
+void Settings::eachTick(double at, bool moved, bool typed) {
+    const QScreen* under = QGuiApplication::screenAt(QCursor::pos());
+    const QStringList acted = attributeInput(moved, typed, under ? under->name() : QString(), focusScreen());
+    for (const QString& name : acted) lastActive[name] = at;
+    if (at >= nextMediaCheck) {
+        blockers = Blockers();
+        if (sessionLocked() || remoteSession()) blockers.all = true;
+        else {
+            if (saved.media) {
+                blockers.media = mediaInfo();
+                blockers.wake = inhibited();
+            }
+            if (saved.skipFullscreen) blockers.fullscreen = fullscreenInfo();
+            blockers.foreground = focusScreen();
+        }
+        nextMediaCheck = at + 1;
+    }
+    for (QScreen* screen : QApplication::screens()) {
+        const QString name = screen->name();
+        if (!saved.screens.value(name)) {
+            stopScreen(name);
+            continue;
+        }
+        if (!lastActive.contains(name)) lastActive[name] = at;
+        Overlay* window = overlayOn(name);
+        const bool blocked = isBlocked(saved, blockers, name);
+        if (window) {
+            if (blocked || (at - window->shownAt >= 1.0 && acted.contains(name))) stopScreen(name);
+        } else if (!blocked && at - lastActive[name] >= saved.timeout) {
+            if (overlays.isEmpty()) {
+                manual = false;
+                if (!prepare(saved, false)) continue;
+                started = now();
+                poll->start(50);
+            }
+            addOverlay(screen, saved);
+            logLine(QStringLiteral("saver started on %1 (idle)").arg(name));
+            if (movie && overlays.size() == 1) movie->start();
+            indicate();
+        }
+    }
 }
 
 void Settings::tick() {
     const double idleSeconds = idle ? idle->seconds() : -1;
     const bool haveIdle = idleSeconds >= 0;
     const double at = now();
+    const QPoint pos = QCursor::pos();
+    const bool moved = pos != lastPos, typed = haveIdle && idleSeconds + .001 < lastIdle;
+    lastPos = pos;
+    if (haveIdle) lastIdle = idleSeconds;
+    if (eachMonitor() && !(manual && !overlays.isEmpty())) {
+        eachTick(at, moved, typed);
+        return;
+    }
     const bool automatic = !overlays.isEmpty() && !manual;
     const bool overdue = haveIdle && idleSeconds >= saved.timeout;
-    if (saved.media && (automatic || (overlays.isEmpty() && overdue))) {
+    if (automatic || (overlays.isEmpty() && overdue)) {
         if (at >= nextMediaCheck) {
-            mediaActive = mediaPlaying();
+            blockers = Blockers();
+            if (sessionLocked() || remoteSession()) blockers.all = true;
+            else {
+                if (saved.media) {
+                    blockers.media = mediaInfo();
+                    blockers.wake = inhibited();
+                }
+                if (saved.skipFullscreen && x11) blockers.fullscreen = fullscreenInfo();
+            }
+            logLine(QStringLiteral("blockers: media=%1 wake=%2 all=%3").arg(blockers.media.playing).arg(blockers.wake).arg(blockers.all));
             nextMediaCheck = at + 1;
         }
-        if (mediaActive) {
+        if (isBlocked(saved, blockers, QString())) {
             if (automatic) stop();
             return;
         }
@@ -851,7 +1277,6 @@ void Settings::tick() {
         if (overdue) launch(saved, false);
         return;
     }
-    const QPoint pos = QCursor::pos();
     if (at - started < .5) anchor = pos;
     else if ((pos - anchor).manhattanLength() >= 4 || (haveIdle && idleSeconds < .12 && !QApplication::queryKeyboardModifiers()))
         stop();

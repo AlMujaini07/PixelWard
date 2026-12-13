@@ -20,6 +20,7 @@
 #include <endpointvolume.h>
 #include <audiopolicy.h>
 #include <wtsapi32.h>
+#include <oleacc.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <commctrl.h>
@@ -43,6 +44,8 @@ using std::max;
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "wtsapi32.lib")
+#pragma comment(lib, "oleacc.lib")
+#pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "powrprof.lib")
@@ -1110,9 +1113,24 @@ enum { ID_IDLE = 101, ID_IDLESPIN, ID_PATH, ID_BROWSE, ID_BRIGHT, ID_BRIGHTVAL, 
        ID_STARS, ID_STARSVAL, ID_STARSPD, ID_STARSPDVAL, ID_CSIZE, ID_CSIZEVAL, ID_FADE, ID_FADEVAL,
        ID_CDATE, ID_CMOVE, ID_CSPEED, ID_CSPEEDVAL, ID_CFONT, ID_CCOLOR, ID_PERMON, ID_PERAUDIO, ID_FULLSCREEN, ID_AUTOUPDATE,
        ID_STYLE0 = 150, ID_MONITOR = 200, ID_HEAD = 300, ID_GRAY, ID_TEXT };
-static const COLORREF BG = RGB(30, 31, 34), PANEL = RGB(43, 45, 49), TEXTC = RGB(226, 228, 231), GRAYC = RGB(137, 141, 148),
+static COLORREF BG = RGB(30, 31, 34), PANEL = RGB(43, 45, 49), TEXTC = RGB(226, 228, 231), GRAYC = RGB(137, 141, 148),
                       BLUE = RGB(79, 142, 247), ACCENT = RGB(47, 107, 235), BUTTON = RGB(52, 54, 59), EDGE = RGB(78, 80, 86);
-static const COLORREF GOOD = RGB(76, 200, 120), WARN = RGB(240, 180, 60), BAD = RGB(235, 90, 90);
+static COLORREF GOOD = RGB(76, 200, 120), WARN = RGB(240, 180, 60), BAD = RGB(235, 90, 90);
+static bool highContrast;
+// Follow the user's colors when Windows high contrast is on, instead of the built-in dark theme.
+static void ApplyPalette() {
+    HIGHCONTRASTW hc = {sizeof hc};
+    highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
+    if (!highContrast) return;
+    BG = PANEL = GetSysColor(COLOR_WINDOW);
+    TEXTC = GetSysColor(COLOR_WINDOWTEXT);
+    GRAYC = GetSysColor(COLOR_GRAYTEXT);
+    BLUE = GetSysColor(COLOR_HOTLIGHT);
+    ACCENT = GetSysColor(COLOR_HIGHLIGHT);
+    BUTTON = GetSysColor(COLOR_BTNFACE);
+    EDGE = GetSysColor(COLOR_WINDOWTEXT);
+    GOOD = WARN = BAD = GetSysColor(COLOR_WINDOWTEXT);   // the risk text itself says Low, Moderate or High
+}
 static HBRUSH bgBrush, editBrush;
 static int dpi = 96;
 static HFONT uiFont, boldFont;
@@ -1140,7 +1158,10 @@ static bool Ready() { return hSettings && GetDlgItem(hSettings, ID_HOTKEY); }
 static bool Checked(int id) { return checks[id]; }
 static void SetCheck(int id, bool on) {
     checks[id] = on;
-    if (hSettings) InvalidateRect(GetDlgItem(hSettings, id), nullptr, FALSE);
+    if (hSettings) {
+        InvalidateRect(GetDlgItem(hSettings, id), nullptr, FALSE);
+        NotifyWinEvent(EVENT_OBJECT_STATECHANGE, GetDlgItem(hSettings, id), OBJID_CLIENT, CHILDID_SELF);
+    }
 }
 static int SliderPos(int id) { return (int)SendDlgItemMessageW(hSettings, id, TBM_GETPOS, 0, 0); }
 static void SetSlider(int id, int v) {
@@ -1167,7 +1188,7 @@ static void Relayout() {
     for (auto& f : flow) MoveY(f.first, f.second + shift);
     int blockEnd = 594 + shift;                              // end of the disclaimer text
     int bottom = max(blockEnd + 26, leftColumnEnd);
-    for (auto& f : footer) MoveY(f.first, bottom);
+    for (auto& f : footer) MoveY(f.first, bottom + f.second);
     RECT rc = {0, 0, S(720), S(bottom + 60)};
     AdjustWindowRectExForDpi(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0, dpi);
     SetWindowPos(hSettings, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1337,6 +1358,78 @@ static void RoundFill(Graphics& gr, RectF r, REAL radius, Color color) {
     gr.FillPath(&brush, &path);
 }
 
+// The checkboxes and style buttons are drawn by hand, so Windows would report them as plain push buttons.
+// This wrapper tells screen readers what they really are (check box or radio button) and whether they are on.
+class AccessibleButton : public IAccessible {
+    LONG refs = 1;
+    IAccessible* inner;
+    HWND hwnd;
+    bool IsRadio() const { int id = GetDlgCtrlID(hwnd); return id >= ID_STYLE0 && id < ID_STYLE0 + 4; }
+    bool IsOn() const { int id = GetDlgCtrlID(hwnd); return IsRadio() ? curStyle == id - ID_STYLE0 : checks[id]; }
+public:
+    AccessibleButton(IAccessible* i, HWND h) : inner(i), hwnd(h) {}
+    ~AccessibleButton() { inner->Release(); }
+    STDMETHODIMP QueryInterface(REFIID riid, void** out) override {
+        if (riid == IID_IUnknown || riid == IID_IDispatch || riid == IID_IAccessible) { *out = static_cast<IAccessible*>(this); AddRef(); return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&refs); }
+    STDMETHODIMP_(ULONG) Release() override { ULONG r = InterlockedDecrement(&refs); if (!r) delete this; return r; }
+    STDMETHODIMP GetTypeInfoCount(UINT* n) override { return inner->GetTypeInfoCount(n); }
+    STDMETHODIMP GetTypeInfo(UINT i, LCID l, ITypeInfo** t) override { return inner->GetTypeInfo(i, l, t); }
+    STDMETHODIMP GetIDsOfNames(REFIID r, LPOLESTR* n, UINT c, LCID l, DISPID* d) override { return inner->GetIDsOfNames(r, n, c, l, d); }
+    STDMETHODIMP Invoke(DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS* p, VARIANT* v, EXCEPINFO* e, UINT* u) override { return inner->Invoke(id, r, l, f, p, v, e, u); }
+    STDMETHODIMP get_accParent(IDispatch** p) override { return inner->get_accParent(p); }
+    STDMETHODIMP get_accChildCount(long* n) override { return inner->get_accChildCount(n); }
+    STDMETHODIMP get_accChild(VARIANT v, IDispatch** p) override { return inner->get_accChild(v, p); }
+    STDMETHODIMP get_accName(VARIANT v, BSTR* n) override { return inner->get_accName(v, n); }
+    STDMETHODIMP get_accValue(VARIANT v, BSTR* n) override { return inner->get_accValue(v, n); }
+    STDMETHODIMP get_accDescription(VARIANT v, BSTR* n) override { return inner->get_accDescription(v, n); }
+    STDMETHODIMP get_accRole(VARIANT v, VARIANT* r) override {
+        if (v.vt == VT_I4 && v.lVal == CHILDID_SELF) {
+            r->vt = VT_I4;
+            r->lVal = IsRadio() ? ROLE_SYSTEM_RADIOBUTTON : ROLE_SYSTEM_CHECKBUTTON;
+            return S_OK;
+        }
+        return inner->get_accRole(v, r);
+    }
+    STDMETHODIMP get_accState(VARIANT v, VARIANT* st) override {
+        HRESULT hr = inner->get_accState(v, st);
+        if (SUCCEEDED(hr) && v.vt == VT_I4 && v.lVal == CHILDID_SELF && st->vt == VT_I4) {
+            if (IsOn()) st->lVal |= STATE_SYSTEM_CHECKED;
+            if (!IsWindowEnabled(hwnd)) st->lVal |= STATE_SYSTEM_UNAVAILABLE;
+        }
+        return hr;
+    }
+    STDMETHODIMP get_accHelp(VARIANT v, BSTR* n) override { return inner->get_accHelp(v, n); }
+    STDMETHODIMP get_accHelpTopic(BSTR* f, VARIANT v, long* id) override { return inner->get_accHelpTopic(f, v, id); }
+    STDMETHODIMP get_accKeyboardShortcut(VARIANT v, BSTR* n) override { return inner->get_accKeyboardShortcut(v, n); }
+    STDMETHODIMP get_accFocus(VARIANT* v) override { return inner->get_accFocus(v); }
+    STDMETHODIMP get_accSelection(VARIANT* v) override { return inner->get_accSelection(v); }
+    STDMETHODIMP get_accDefaultAction(VARIANT v, BSTR* n) override { return inner->get_accDefaultAction(v, n); }
+    STDMETHODIMP accSelect(long f, VARIANT v) override { return inner->accSelect(f, v); }
+    STDMETHODIMP accLocation(long* l, long* t, long* w, long* h, VARIANT v) override { return inner->accLocation(l, t, w, h, v); }
+    STDMETHODIMP accNavigate(long d, VARIANT s, VARIANT* e) override { return inner->accNavigate(d, s, e); }
+    STDMETHODIMP accHitTest(long x, long y, VARIANT* v) override { return inner->accHitTest(x, y, v); }
+    STDMETHODIMP accDoDefaultAction(VARIANT v) override { return inner->accDoDefaultAction(v); }
+    STDMETHODIMP put_accName(VARIANT v, BSTR n) override { return inner->put_accName(v, n); }
+    STDMETHODIMP put_accValue(VARIANT v, BSTR n) override { return inner->put_accValue(v, n); }
+};
+static LRESULT CALLBACK AccessibleButtonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_GETOBJECT && (LONG)lp == OBJID_CLIENT) {
+        IAccessible* inner = nullptr;
+        if (SUCCEEDED(CreateStdAccessibleObject(hwnd, OBJID_CLIENT, IID_PPV_ARGS(&inner))) && inner) {
+            AccessibleButton* wrapper = new AccessibleButton(inner, hwnd);
+            LRESULT result = LresultFromObject(IID_IAccessible, wp, wrapper);
+            wrapper->Release();
+            return result;
+        }
+    }
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, AccessibleButtonProc, 1);
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 static void DrawButton(const DRAWITEMSTRUCT* d) {
     int id = (int)d->CtlID;
     bool pressed = d->itemState & ODS_SELECTED, focus = d->itemState & ODS_FOCUS, disabled = d->itemState & ODS_DISABLED;
@@ -1410,7 +1503,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_CREATE: {
         hSettings = hwnd;
         previewStart = HiMs();
-        BOOL dark = TRUE;
+        BOOL dark = !highContrast;
         DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
                      GetSystemMetricsForDpi(SM_CXICON, dpi), GetSystemMetricsForDpi(SM_CYICON, dpi), LR_DEFAULTCOLOR));
@@ -1533,8 +1626,16 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         footer.push_back({push(L"Open config file", 208, bottom, 124, 36, ID_OPENCFG), 0});
         footer.push_back({push(L"Check for updates", 340, bottom, 150, 36, ID_UPDATES), 0});
         footer.push_back({push(L"Close", 622, bottom, 74, 36, ID_CLOSE), 0});
+        wchar_t versionText[40];
+        swprintf_s(versionText, L"Version %S", PIXELWARD_VERSION);
+        footer.push_back({label(versionText, 500, bottom + 10, 116, 20, ID_GRAY), 10});
 
-        EnumChildWindows(hwnd, [](HWND c, LPARAM) -> BOOL { SendMessageW(c, WM_SETFONT, (WPARAM)uiFont, TRUE); return TRUE; }, 0);
+        EnumChildWindows(hwnd, [](HWND c, LPARAM) -> BOOL {
+            SendMessageW(c, WM_SETFONT, (WPARAM)uiFont, TRUE);
+            int id = GetDlgCtrlID(c);
+            if (IsCheck(id) || (id >= ID_STYLE0 && id < ID_STYLE0 + 4)) SetWindowSubclass(c, AccessibleButtonProc, 1, 0);
+            return TRUE;
+        }, 0);
         for (HWND h : headings) SendMessageW(h, WM_SETFONT, (WPARAM)boldFont, TRUE);
         RECT rc = {0, 0, S(720), S(bottom + 60)};
         AdjustWindowRectExForDpi(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0, dpi);
@@ -1567,10 +1668,14 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
         bool check = IsCheck(id);
+        if (id == IDCANCEL) { ShowWindow(hwnd, SW_HIDE); return 0; }   // Esc
         if (id == ID_PATH && code == EN_CHANGE) SetTimer(hwnd, 1, 400, nullptr);
         else if (id >= ID_STYLE0 && id < ID_STYLE0 + 4 && code == BN_CLICKED) {
             curStyle = id - ID_STYLE0;
-            for (int i = 0; i < 4; ++i) InvalidateRect(GetDlgItem(hwnd, ID_STYLE0 + i), nullptr, FALSE);
+            for (int i = 0; i < 4; ++i) {
+                InvalidateRect(GetDlgItem(hwnd, ID_STYLE0 + i), nullptr, FALSE);
+                NotifyWinEvent(EVENT_OBJECT_STATECHANGE, GetDlgItem(hwnd, ID_STYLE0 + i), OBJID_CLIENT, CHILDID_SELF);
+            }
             ShowGroups();
             UpdateRisk();
         } else if (check && code == BN_CLICKED) {
@@ -1814,6 +1919,34 @@ static int SelfTest(const wchar_t* report) {
             (void)last; (void)gray;
         }
         check(tidy, "settings layout has no overlap or dead space at the bottom");
+        {
+            IAccessible* acc = nullptr;
+            VARIANT self;
+            self.vt = VT_I4;
+            self.lVal = CHILDID_SELF;
+            VARIANT role = {}, state = {};
+            BSTR name = nullptr;
+            SetCheck(ID_MEDIA, true);
+            bool got = SUCCEEDED(AccessibleObjectFromWindow(GetDlgItem(hSettings, ID_MEDIA), OBJID_CLIENT, IID_PPV_ARGS(&acc))) && acc;
+            check(got, "checkbox exposes an accessible object");
+            if (got) {
+                check(SUCCEEDED(acc->get_accRole(self, &role)) && role.lVal == ROLE_SYSTEM_CHECKBUTTON, "checkbox reports the check box role");
+                check(SUCCEEDED(acc->get_accName(self, &name)) && name && !wcscmp(name, L"Stay off while audio is playing"), "checkbox has an accessible name");
+                SysFreeString(name);
+                check(SUCCEEDED(acc->get_accState(self, &state)) && (state.lVal & STATE_SYSTEM_CHECKED), "checked checkbox reports checked");
+                SetCheck(ID_MEDIA, false);
+                check(SUCCEEDED(acc->get_accState(self, &state)) && !(state.lVal & STATE_SYSTEM_CHECKED), "unchecked checkbox reports not checked");
+                acc->Release();
+            }
+            IAccessible* radio = nullptr;
+            if (SUCCEEDED(AccessibleObjectFromWindow(GetDlgItem(hSettings, ID_STYLE0 + 1), OBJID_CLIENT, IID_PPV_ARGS(&radio))) && radio) {
+                curStyle = 1;
+                check(SUCCEEDED(radio->get_accRole(self, &role)) && role.lVal == ROLE_SYSTEM_RADIOBUTTON &&
+                      SUCCEEDED(radio->get_accState(self, &state)) && (state.lVal & STATE_SYSTEM_CHECKED), "style buttons are radio buttons with state");
+                radio->Release();
+            } else check(false, "style buttons are radio buttons with state");
+            SetCheck(ID_MEDIA, true);
+        }
         SetCheck(ID_PERMON, false);
         UpdateApply();
         bool offWhenUnticked = !IsWindowEnabled(GetDlgItem(hSettings, ID_PERAUDIO));
@@ -1866,6 +1999,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     GdiplusStartup(&token, &startup, nullptr);
     INITCOMMONCONTROLSEX controls = {sizeof controls, ICC_BAR_CLASSES | ICC_UPDOWN_CLASS};
     InitCommonControlsEx(&controls);
+    ApplyPalette();
     bgBrush = CreateSolidBrush(BG);
     editBrush = CreateSolidBrush(PANEL);
     InitStars();

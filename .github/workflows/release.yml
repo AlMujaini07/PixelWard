@@ -37,10 +37,20 @@ jobs:
           if (!(Get-Content src/version.h).Contains("#define PIXELWARD_VERSION `"$version`"")) {
             throw 'Update src/version.h before tagging'
           }
+          if (!(Get-Content src/version.h).Contains("#define PIXELWARD_VERSION_NUM $($version.Replace('.', ',')),0")) {
+            throw 'Update PIXELWARD_VERSION_NUM in src/version.h before tagging'
+          }
           .\build.bat
           if ($LASTEXITCODE -or !(Test-Path build/pixelward.exe)) { throw 'Build failed' }
           $hash = (Get-FileHash build/pixelward.exe -Algorithm SHA256).Hash
           "$version $hash" | Set-Content build/pixelward-update.txt -Encoding ascii
+
+      - name: Build and test installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          .\installer\build.ps1
+          .\installer\test.ps1
 
       - uses: actions/download-artifact@v4
         with:
@@ -49,7 +59,7 @@ jobs:
       - name: Hash release assets
         shell: pwsh
         run: |
-          Get-FileHash build/pixelward.exe,build/*.deb,build/*.tar.gz,build/pixelward-update.txt | ForEach-Object {
+          Get-FileHash build/pixelward.exe,build/pixelward-setup.exe,build/*.deb,build/*.tar.gz,build/pixelward-update.txt | ForEach-Object {
             "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
           } | Set-Content build/SHA256SUMS -Encoding ascii
       - name: Attest build provenance
@@ -57,6 +67,7 @@ jobs:
         with:
           subject-path: |
             build/pixelward.exe
+            build/pixelward-setup.exe
             build/*.deb
             build/*.tar.gz
       - name: Create Release
@@ -66,6 +77,7 @@ jobs:
           generate_release_notes: true
           files: |
             build/pixelward.exe
+            build/pixelward-setup.exe
             build/pixelward-update.txt
             build/*.deb
             build/*.tar.gz

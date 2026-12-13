@@ -60,6 +60,7 @@ int main(int argc, char** argv) {
     QTemporaryDir tmp;
     CHECK(tmp.isValid());
     qputenv("XDG_CONFIG_HOME", tmp.path().toUtf8());
+    qputenv("PIXELWARD_NO_AUTOUPDATE", "1");
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("PixelWard"));
     const QString version = QString::fromLatin1(PIXELWARD_VERSION);
@@ -105,6 +106,101 @@ int main(int argc, char** argv) {
     CHECK(parseStreams(QStringLiteral("Sink Input #1\n\tCorked: no\n\tMute: no\n")));
     CHECK(!parseStreams(QStringLiteral("Sink Input #1\n\tCorked: yes\n\tMute: no\nSink Input #2\n\tCorked: no\n\tMute: yes\n")));
     CHECK(!s.applyButton->isEnabled());
+
+    // Per-style options are stored, and only the options of the selected style are shown.
+    s.styleBox->setCurrentText(QStringLiteral("Starfield"));
+    CHECK(!s.starPanel->isHidden() && s.clockPanel->isHidden() && s.customPanel->isHidden());
+    s.styleBox->setCurrentText(QStringLiteral("Clock"));
+    CHECK(s.starPanel->isHidden() && !s.clockPanel->isHidden() && s.customPanel->isHidden());
+    s.styleBox->setCurrentText(QStringLiteral("Custom"));
+    CHECK(s.starPanel->isHidden() && s.clockPanel->isHidden() && !s.customPanel->isHidden());
+    s.styleBox->setCurrentText(QStringLiteral("Black"));
+    CHECK(!s.light->isEnabled() && !s.fade->isEnabled());
+    s.starCount->setValue(222);
+    s.clock24->setChecked(false);
+    s.fade->setValue(3);
+    s.edge->setValue(2);
+    s.skipFullscreen->setChecked(false);
+    s.save();
+    CHECK(s.store.value(QStringLiteral("starCount")).toInt() == 222 && !s.store.value(QStringLiteral("clock24")).toBool() &&
+          s.store.value(QStringLiteral("fade")).toInt() == 3 && s.store.value(QStringLiteral("edge")).toInt() == 2 &&
+          !s.store.value(QStringLiteral("skipFullscreen")).toBool());
+    s.fade->setValue(0);
+    s.edge->setValue(0);
+    s.skipFullscreen->setChecked(true);
+    s.save();
+
+    // Screen readers get a name for every control.
+    auto accessibleName = [](QWidget* w) {
+        QAccessibleInterface* i = QAccessible::queryAccessibleInterface(w);
+        return i ? i->text(QAccessible::Name) : QString();
+    };
+    CHECK(accessibleName(s.timeout) == QStringLiteral("Idle timeout"));
+    CHECK(accessibleName(s.media) == QStringLiteral("Prevent idle activation during media playback"));
+    CHECK(accessibleName(s.path) == QStringLiteral("Image or GIF file"));
+    CHECK(accessibleName(s.browse).contains(QStringLiteral("Browse")));
+    CHECK(accessibleName(s.hotkey) == QStringLiteral("Toggle hotkey"));
+    CHECK(accessibleName(s.styleBox) == QStringLiteral("Screen saver"));
+    CHECK(accessibleName(s.clockFont) == QStringLiteral("Font"));
+    for (QCheckBox* box : s.boxes) CHECK(!accessibleName(box).isEmpty());
+
+    // Audio streams, per-monitor decisions and session checks
+    const AudioInfo audio = parseAudio(QStringLiteral(
+        "Sink Input #5\n\tCorked: no\n\tMute: no\n\tProperties:\n\t\tapplication.process.id = \"4242\"\n"
+        "Sink Input #6\n\tCorked: no\n\tMute: no\n"
+        "Sink Input #7\n\tCorked: yes\n\tMute: no\n\t\tapplication.process.id = \"99\"\n"));
+    CHECK(audio.playing && audio.unknown && audio.pids == QList<unsigned>{4242});
+    CHECK(!parseAudio(QStringLiteral("Sink Input #1\n\tCorked: yes\n\tMute: no\n")).playing);
+    {
+        State k;
+        k.perMonitor = true;
+        k.perMonitorAudio = true;
+        k.media = true;
+        Blockers none;
+        CHECK(!isBlocked(k, none, QStringLiteral("A")));
+        Blockers playing;
+        playing.media.playing = true;
+        playing.media.screens = {QStringLiteral("A")};
+        CHECK(isBlocked(k, playing, QStringLiteral("A")) && !isBlocked(k, playing, QStringLiteral("B")));
+        playing.media.unattributed = true;
+        CHECK(isBlocked(k, playing, QStringLiteral("B")));
+        k.perMonitorAudio = false;
+        Blockers other;
+        other.media.playing = true;
+        other.media.screens = {QStringLiteral("A")};
+        CHECK(isBlocked(k, other, QStringLiteral("B")));
+        k.perMonitorAudio = true;
+        k.perMonitor = false;
+        CHECK(isBlocked(k, other, QStringLiteral("B")));
+        k.perMonitor = true;
+        k.media = false;
+        CHECK(!isBlocked(k, other, QStringLiteral("A")));
+        k.media = true;
+        Blockers awake;
+        awake.wake = true;
+        awake.foreground = QStringLiteral("A");
+        CHECK(isBlocked(k, awake, QStringLiteral("A")) && !isBlocked(k, awake, QStringLiteral("B")));
+        Blockers full;
+        full.fullscreen.screens = {QStringLiteral("B")};
+        CHECK(isBlocked(k, full, QStringLiteral("B")) && !isBlocked(k, full, QStringLiteral("A")));
+        full.fullscreen.all = true;
+        CHECK(isBlocked(k, full, QStringLiteral("A")));
+        Blockers locked;
+        locked.all = true;
+        CHECK(isBlocked(k, locked, QStringLiteral("A")));
+        CHECK(attributeInput(true, true, QStringLiteral("A"), QStringLiteral("B")) == QStringList{QStringLiteral("A")});
+        CHECK(attributeInput(false, true, QStringLiteral("A"), QStringLiteral("B")) == (QStringList{QStringLiteral("A"), QStringLiteral("B")}));
+        CHECK(attributeInput(false, false, QStringLiteral("A"), QStringLiteral("B")).isEmpty());
+    }
+    qputenv("XRDP_SESSION", "1");
+    CHECK(remoteSession());
+    qunsetenv("XRDP_SESSION");
+    CHECK(!remoteSession());
+    (void)sessionLocked();
+    bool haveActive = false;
+    (void)x11ActiveCenter(&haveActive);
+    (void)x11Windows();
+    CHECK(!screenAtNative(QPoint(1, 1)).isEmpty());
 
     QDBusConnection bus = QDBusConnection::sessionBus();
     auto* commands = new Commands(&s);
@@ -213,6 +309,27 @@ int main(int argc, char** argv) {
     CHECK(!s.preview->isEnabled());
     s.finishAnalysis();
 
+    // Independent idle timers: a screen starts after its own timeout and wakes when the pointer moves onto it.
+    s.saved.perMonitor = true;
+    s.saved.timeout = 1;
+    s.saved.media = false;
+    s.nextMediaCheck = 0;
+    CHECK(s.eachMonitor());
+    s.tick();
+    CHECK(s.overlays.isEmpty());
+    QTest::qWait(1300);
+    s.tick();
+    CHECK(!s.overlays.isEmpty());
+    QTest::qWait(1100);
+    run(QStringLiteral("xdotool"), {QStringLiteral("mousemove"), QStringLiteral("10"), QStringLiteral("10")});
+    QTest::qWait(100);
+    s.tick();
+    CHECK(s.overlays.isEmpty());
+    s.saved.perMonitor = false;
+    s.saved.media = true;
+    s.saved.timeout = 222;
+    s.stop();
+
     // Updater: serve a newer release locally, then try a good and a corrupted package.
     const QString root = tmp.path() + QStringLiteral("/releases");
     CHECK(QDir().mkpath(root + QStringLiteral("/latest/download")));
@@ -261,6 +378,18 @@ int main(int argc, char** argv) {
     log.clear();
     runCheck();
     CHECK(log.last().contains(QStringLiteral("No published release")));
+
+    // The background check stays quiet unless a newer version exists.
+    writeSums(good + "  pixelward_99.0.0_amd64.deb\n");
+    QStringList found;
+    u->checkQuiet([&](const QString& version) { found << version; });
+    for (int i = 0; i < 200 && u->busy; ++i) QTest::qWait(30);
+    CHECK(found == QStringList{QStringLiteral("99.0.0")});
+    writeSums(good + "  pixelward_0.0.1_amd64.deb\n");
+    found.clear();
+    u->checkQuiet([&](const QString& version) { found << version; });
+    for (int i = 0; i < 200 && u->busy; ++i) QTest::qWait(30);
+    CHECK(found.isEmpty());
 
     // Version ordering and checksum-list parsing.
     CHECK(versionKey(QStringLiteral("1.10.0")) > versionKey(QStringLiteral("1.9.9")));

@@ -3,7 +3,7 @@
 on:
   push:
     branches: [main]
-    paths: ['src/**', 'assets/**', 'build.bat', '.github/workflows/build.yml']
+    paths: ['src/**', 'assets/**', 'installer/**', 'build.bat', '.github/workflows/build.yml']
   pull_request:
 
 jobs:
@@ -22,7 +22,17 @@ jobs:
           $p = Start-Process build\pixelward.exe -ArgumentList '--selftest', "$PWD\build\selftest.txt" -PassThru -Wait
           Get-Content build\selftest.txt
           if ($p.ExitCode) { throw 'Self-test failed' }
+      - name: Build installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          .\installer\build.ps1
+      - name: Test installer (silent install, check, uninstall)
+        shell: pwsh
+        run: .\installer\test.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: pixelward_exe
-          path: build/pixelward.exe
+          path: |
+            build/pixelward.exe
+            build/pixelward-setup.exe
