@@ -15,7 +15,9 @@ is a visual overlay, not a lock screen.
   inhibitors and PulseAudio/PipeWire streams)
 - Global hotkey to start or stop the saver (default `Ctrl+Alt+O`)
 - Burn-in risk estimate for custom images, with a suggested safer brightness
-- Brightness dimming and slow drift for custom images
+- Per-style options: brightness for every style; custom images get fill-to-screen, drift and drift
+  speed; starfield gets star count and speed; the clock gets 12/24-hour, seconds and size
+- Fade-in time, and edge compensation (extra pixels past the screen edge for panels with pixel shift)
 - Tray icon: click to start or stop, right-click for style, settings and updates
 - Start with Windows / at login
 - Checksum-verified updates from GitHub releases
@@ -32,6 +34,10 @@ shortcut follows the executable if you move it. `pixelward.exe --uninstall` remo
 and the start-with-Windows entry.
 Command line: `--tray` (start hidden), `--toggle` (start or stop the saver in the running
 instance), `--debug` (log to `%APPDATA%\PixelWard\pixelward.log`).
+
+Idle detection uses `GetLastInputInfo` plus XInput polling, because gamepads do not reset the
+system idle timer. The saver also stays off while an app keeps the display awake (video players,
+games), which Windows reports through its execution state; both checks can be switched off.
 
 Per-monitor idle timers are not implemented: one idle timer drives all enabled monitors.
 

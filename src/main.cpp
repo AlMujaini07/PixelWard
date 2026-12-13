@@ -23,6 +23,7 @@
 #include <uxtheme.h>
 #include <dwmapi.h>
 #include <shobjidl.h>
+#include <powrprof.h>
 using std::min;
 using std::max;
 #include <gdiplus.h>
@@ -40,6 +41,7 @@ using std::max;
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "powrprof.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace Gdiplus;
@@ -50,10 +52,17 @@ static const wchar_t* STYLES[] = {L"Black", L"Starfield", L"Clock", L"Custom"};
 
 // ---------------------------------------------------------------- configuration
 struct Cfg {
-    int idle = 300, style = 0, brightness = 50;
-    bool drift = true, media = true, startup = false, debug = false;
+    int idle = 300, style = 0, brightness = 50, driftSpeed = 30, starCount = 180, starSpeed = 50, clockSize = 100, fade = 0, edge = 0;
+    bool drift = true, media = true, startup = false, debug = false, fill = false, clock24 = true, clockSeconds = true, wake = true;
     std::wstring image, hotkey = L"Ctrl+Alt+O";
     std::vector<std::wstring> off;   // device names of monitors without the saver
+    bool operator==(const Cfg& o) const {
+        return idle == o.idle && style == o.style && brightness == o.brightness && driftSpeed == o.driftSpeed &&
+               drift == o.drift && media == o.media && startup == o.startup && debug == o.debug &&
+               starCount == o.starCount && starSpeed == o.starSpeed && clockSize == o.clockSize && fade == o.fade && edge == o.edge &&
+               fill == o.fill && clock24 == o.clock24 && clockSeconds == o.clockSeconds && wake == o.wake &&
+               image == o.image && hotkey == o.hotkey && off == o.off;
+    }
 };
 static Cfg g;
 static HINSTANCE hInst;
@@ -125,6 +134,16 @@ static void LoadConfig(Cfg& c) {
     c.idle = std::clamp((int)GetPrivateProfileIntW(L"saver", L"idleSeconds", 300, ini.c_str()), 5, 86400);
     c.style = std::clamp((int)GetPrivateProfileIntW(L"saver", L"style", 0, ini.c_str()), 0, 3);
     c.brightness = std::clamp((int)GetPrivateProfileIntW(L"saver", L"brightness", 50, ini.c_str()), 1, 100);
+    c.driftSpeed = std::clamp((int)GetPrivateProfileIntW(L"saver", L"driftSpeed", 30, ini.c_str()), 1, 100);
+    c.starCount = std::clamp((int)GetPrivateProfileIntW(L"saver", L"starCount", 180, ini.c_str()), 20, 600);
+    c.starSpeed = std::clamp((int)GetPrivateProfileIntW(L"saver", L"starSpeed", 50, ini.c_str()), 10, 200);
+    c.clockSize = std::clamp((int)GetPrivateProfileIntW(L"saver", L"clockSize", 100, ini.c_str()), 40, 250);
+    c.fade = std::clamp((int)GetPrivateProfileIntW(L"saver", L"fadeSeconds", 0, ini.c_str()), 0, 10);
+    c.edge = std::clamp((int)GetPrivateProfileIntW(L"saver", L"edgePixels", 0, ini.c_str()), 0, 32);
+    c.fill = GetPrivateProfileIntW(L"saver", L"fill", 0, ini.c_str()) != 0;
+    c.clock24 = GetPrivateProfileIntW(L"saver", L"clock24", 1, ini.c_str()) != 0;
+    c.clockSeconds = GetPrivateProfileIntW(L"saver", L"clockSeconds", 1, ini.c_str()) != 0;
+    c.wake = GetPrivateProfileIntW(L"saver", L"respectWake", 1, ini.c_str()) != 0;
     c.drift = GetPrivateProfileIntW(L"saver", L"drift", 1, ini.c_str()) != 0;
     c.media = GetPrivateProfileIntW(L"saver", L"media", 1, ini.c_str()) != 0;
     c.startup = GetPrivateProfileIntW(L"saver", L"startup", 0, ini.c_str()) != 0;
@@ -151,7 +170,11 @@ static bool SaveConfig(const Cfg& c) {
         return WritePrivateProfileStringW(section, key, std::to_wstring(v).c_str(), ini.c_str()) != 0;
     };
     bool ok = number(L"saver", L"idleSeconds", c.idle) && number(L"saver", L"style", c.style) &&
-              number(L"saver", L"brightness", c.brightness) && number(L"saver", L"drift", c.drift) &&
+              number(L"saver", L"brightness", c.brightness) && number(L"saver", L"driftSpeed", c.driftSpeed) && number(L"saver", L"starCount", c.starCount) &&
+              number(L"saver", L"starSpeed", c.starSpeed) && number(L"saver", L"clockSize", c.clockSize) &&
+              number(L"saver", L"fadeSeconds", c.fade) && number(L"saver", L"edgePixels", c.edge) &&
+              number(L"saver", L"fill", c.fill) && number(L"saver", L"clock24", c.clock24) &&
+              number(L"saver", L"clockSeconds", c.clockSeconds) && number(L"saver", L"respectWake", c.wake) && number(L"saver", L"drift", c.drift) &&
               number(L"saver", L"media", c.media) && number(L"saver", L"startup", c.startup) && number(L"saver", L"debug", c.debug) &&
               WritePrivateProfileStringW(L"saver", L"image", c.image.c_str(), ini.c_str()) &&
               WritePrivateProfileStringW(L"saver", L"hotkey", c.hotkey.c_str(), ini.c_str());
@@ -336,44 +359,88 @@ static Pic saverPic, previewPic;
 
 static void InitStars() {
     stars.clear();
-    for (int i = 0; i < 180; ++i)
+    for (int i = 0; i < 600; ++i)
         stars.push_back({rand() / (float)RAND_MAX, rand() / (float)RAND_MAX, .015f + .075f * rand() / RAND_MAX});
 }
 
+// Gamepads never reset the system idle timer, so poll XInput and count real activity as input.
+static DWORD controllerTick;
+static void PollControllers() {
+    typedef DWORD(WINAPI* GetState)(DWORD, void*);
+    static GetState get;
+    static bool tried;
+    if (!tried) {
+        tried = true;
+        if (HMODULE m = LoadLibraryW(L"xinput1_4.dll")) get = (GetState)GetProcAddress(m, "XInputGetState");
+    }
+    if (!get) return;
+    struct State { DWORD packet; WORD buttons; BYTE left, right; SHORT lx, ly, rx, ry; };
+    for (DWORD i = 0; i < 4; ++i) {
+        State state;
+        if (get(i, &state) != ERROR_SUCCESS) continue;
+        if (state.buttons || state.left > 40 || state.right > 40 || abs(state.lx) > 9000 || abs(state.ly) > 9000 ||
+            abs(state.rx) > 9000 || abs(state.ry) > 9000)
+            controllerTick = GetTickCount();
+    }
+}
 static DWORD LastInput() {
     LASTINPUTINFO info = {sizeof info};
-    return GetLastInputInfo(&info) ? info.dwTime : 0;
+    DWORD system = GetLastInputInfo(&info) ? info.dwTime : 0;
+    PollControllers();
+    if (!controllerTick) return system;
+    DWORD now = GetTickCount();
+    return now - controllerTick < now - system ? controllerTick : system;   // wrap-safe: compare ages
+}
+
+// Apps such as video players and games ask Windows to keep the display on; that is a better "busy" signal than input.
+static bool DisplayKeptAwake() {
+    EXECUTION_STATE state = 0;
+    return CallNtPowerInformation(SystemExecutionState, nullptr, 0, &state, sizeof state) == 0 && (state & ES_DISPLAY_REQUIRED);
 }
 static DWORD IdleSeconds() { return (GetTickCount() - LastInput()) / 1000; }
 
-static int Bounce(int room, double speed, double t) {
-    return (int)(max(0, room) * fabs(fmod(t * speed + .5, 2.0) - 1));
-}
+// Smooth 0..1 oscillation (freq in cycles per second). It starts mid-way and eases at both ends.
+static double Wave(double t, double freq) { return .5 + .5 * sin(6.283185307179586 * freq * t); }
 
 // Draw one frame of a saver into a w x h surface. Used by the saver windows and the settings preview.
 static void DrawSaver(HDC mem, int w, int h, const Cfg& c, Pic& pic, ULONGLONG elapsed) {
     Graphics gr(mem);
     gr.Clear(Color(255, 0, 0, 0));
     double t = elapsed / 1000.0;
+    auto shade = [&](int r, int green, int blue) {
+        double k = c.brightness / 50.0;   // 50% is the built-in colour
+        return Color(255, (BYTE)min(255.0, r * k), (BYTE)min(255.0, green * k), (BYTE)min(255.0, blue * k));
+    };
     if (c.style == 1) {
-        SolidBrush brush(Color(255, 75, 90, 110));
-        for (const Star& s : stars) {
+        SolidBrush brush(shade(75, 90, 110));
+        double speedFactor = c.starSpeed / 50.0;
+        size_t count = min(stars.size(), (size_t)c.starCount);
+        for (size_t i = 0; i < count; ++i) {
+            const Star& s = stars[i];
             int size = s.speed > .06f ? 2 : 1;
-            gr.FillRectangle(&brush, (int)(w * s.x), (int)(h * fmod(s.y + s.speed * t, 1.0)), size, size);
+            gr.FillRectangle(&brush, (int)(w * s.x), (int)(h * fmod(s.y + s.speed * speedFactor * t, 1.0)), size, size);
         }
     } else if (c.style == 2) {
-        wchar_t text[16];
+        wchar_t text[32];
         SYSTEMTIME now;
         GetLocalTime(&now);
-        swprintf_s(text, L"%02d:%02d:%02d", now.wHour, now.wMinute, now.wSecond);
+        if (c.clock24) {
+            if (c.clockSeconds) swprintf_s(text, L"%02d:%02d:%02d", now.wHour, now.wMinute, now.wSecond);
+            else swprintf_s(text, L"%02d:%02d", now.wHour, now.wMinute);
+        } else {
+            int hour = now.wHour % 12 ? now.wHour % 12 : 12;
+            const wchar_t* half = now.wHour < 12 ? L"AM" : L"PM";
+            if (c.clockSeconds) swprintf_s(text, L"%d:%02d:%02d %s", hour, now.wMinute, now.wSecond, half);
+            else swprintf_s(text, L"%d:%02d %s", hour, now.wMinute, half);
+        }
         FontFamily family(L"Segoe UI");
-        Font font(&family, (REAL)max(12, min(w, h) / 12), FontStyleRegular, UnitPixel);
-        SolidBrush brush(Color(255, 90, 96, 108));
+        Font font(&family, (REAL)max(12.0, min(w, h) / 12.0 * c.clockSize / 100.0), FontStyleRegular, UnitPixel);
+        SolidBrush brush(shade(90, 96, 108));
         RectF box;
         gr.MeasureString(text, -1, &font, PointF(0, 0), &box);
-        gr.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        gr.DrawString(text, -1, &font, PointF((REAL)Bounce((int)(w - box.Width), .04, t),
-                      (REAL)Bounce((int)(h - box.Height), .06, t)), &brush);
+        gr.SetTextRenderingHint(TextRenderingHintAntiAlias);
+        gr.DrawString(text, -1, &font, PointF((REAL)(max(0.f, w - box.Width) * Wave(t, .02)),
+                      (REAL)(max(0.f, h - box.Height) * Wave(t, .027))), &brush);
     } else if (c.style == 3 && pic.img) {
         if (!pic.delays.empty()) {
             UINT at = (UINT)(elapsed % pic.total), frame = 0;
@@ -381,16 +448,25 @@ static void DrawSaver(HDC mem, int w, int h, const Cfg& c, Pic& pic, ULONGLONG e
             pic.img->SelectActiveFrame(&pic.dim, frame);
         }
         double fit = c.drift ? .9 : 1.0;
-        double scale = min(w * fit / pic.img->GetWidth(), h * fit / pic.img->GetHeight());
-        int iw = max(1, (int)(pic.img->GetWidth() * scale)), ih = max(1, (int)(pic.img->GetHeight() * scale));
-        int x = c.drift ? Bounce(w - iw, .014, t) : (w - iw) / 2;
-        int y = c.drift ? Bounce(h - ih, .019, t) : (h - ih) / 2;
+        double sw = w * fit / pic.img->GetWidth(), sh = h * fit / pic.img->GetHeight();
+        double scale = c.fill ? max(sw, sh) : min(sw, sh);
+        float iw = (float)(pic.img->GetWidth() * scale), ih = (float)(pic.img->GetHeight() * scale);
+        double rate = c.driftSpeed * .0016;   // 30 -> one sweep every ~21 s, 100 -> every ~6 s
+        float x = c.drift ? (float)((w - iw) * Wave(t, rate)) : (w - iw) / 2;
+        float y = c.drift ? (float)((h - ih) * Wave(t, rate * 1.37)) : (h - ih) / 2;
         float v = c.brightness / 100.f;
         ColorMatrix matrix = {v, 0, 0, 0, 0,  0, v, 0, 0, 0,  0, 0, v, 0, 0,  0, 0, 0, 1, 0,  0, 0, 0, 0, 1};
         ImageAttributes attributes;
         attributes.SetColorMatrix(&matrix);
-        gr.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-        gr.DrawImage(pic.img, Rect(x, y, iw, ih), 0, 0, pic.img->GetWidth(), pic.img->GetHeight(), UnitPixel, &attributes);
+        attributes.SetWrapMode(WrapModeTileFlipXY);
+        gr.SetInterpolationMode(InterpolationModeHighQualityBilinear);
+        gr.DrawImage(pic.img, RectF(x, y, iw, ih), 0.f, 0.f, (REAL)pic.img->GetWidth(), (REAL)pic.img->GetHeight(),
+                     UnitPixel, &attributes);
+    }
+    if (c.fade > 0 && elapsed < (ULONGLONG)c.fade * 1000) {   // fade in from black
+        int alpha = 255 - (int)(255 * elapsed / (c.fade * 1000.0));
+        SolidBrush veil(Color(alpha, 0, 0, 0));
+        gr.FillRectangle(&veil, 0, 0, w, h);
     }
 }
 
@@ -440,12 +516,13 @@ static bool StartSaver(bool isManual, const Cfg& c) {
         return false;
     }
     startTime = GetTickCount64();
-    UINT interval = active.style == 1 ? 40 : (active.style == 2 || (active.style == 3 && active.drift)) ? 100 : 0;
-    if (!saverPic.delays.empty()) interval = 40;
+    UINT interval = active.style == 1 ? 40 : active.style == 2 ? 33 : (active.style == 3 && active.drift) ? 16 : 0;
+    if (!interval && (!saverPic.delays.empty() || (active.fade > 0 && active.style != 0))) interval = 33;
     for (const Mon& m : Monitors()) {
         if (!Enabled(active, m.name)) continue;
         HWND w = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"PixelWardSaver", L"PixelWard",
-                                 WS_POPUP, m.rc.left, m.rc.top, m.rc.right - m.rc.left, m.rc.bottom - m.rc.top,
+                                 WS_POPUP, m.rc.left - active.edge, m.rc.top - active.edge, m.rc.right - m.rc.left + 2 * active.edge,
+                                 m.rc.bottom - m.rc.top + 2 * active.edge,
                                  nullptr, nullptr, hInst, nullptr);
         if (!w) continue;
         ShowWindow(w, SW_SHOWNOACTIVATE);
@@ -460,6 +537,8 @@ static bool StartSaver(bool isManual, const Cfg& c) {
     return true;
 }
 
+static bool Blocked() { return (g.media && MediaPlaying()) || (g.wake && DisplayKeptAwake()); }
+
 static void Toggle() {
     if (!savers.empty()) StopSaver();
     else StartSaver(true, g);
@@ -470,10 +549,10 @@ static void Tick() {
         DWORD input = LastInput();
         if (GetTickCount64() - startTime < 1000) baseline = input;   // ignore the input that started it
         else if (input != baseline) return StopSaver();
-        if (!manual && g.media && MediaPlaying()) StopSaver();
+        if (!manual && Blocked()) StopSaver();
         return;
     }
-    if (IdleSeconds() >= (DWORD)g.idle && !(g.media && MediaPlaying())) StartSaver(false, g);
+    if (IdleSeconds() >= (DWORD)g.idle && !Blocked()) StartSaver(false, g);
 }
 
 // ---------------------------------------------------------------- updates
@@ -703,8 +782,9 @@ static void RegisterToggleKey(HWND hwnd, const std::wstring& text, bool warn) {
 
 // ---------------------------------------------------------------- settings window (dark theme)
 enum { ID_IDLE = 101, ID_IDLESPIN, ID_PATH, ID_BROWSE, ID_BRIGHT, ID_BRIGHTVAL, ID_DRIFT, ID_MEDIA, ID_DEBUG, ID_STARTUP,
-       ID_HOTKEY, ID_RISK, ID_APPLY, ID_OPENCFG, ID_UPDATES, ID_CLOSE, ID_PREVIEW,
-       ID_STYLE0 = 120, ID_MONITOR = 200, ID_HEAD = 300, ID_GRAY, ID_TEXT };
+       ID_HOTKEY, ID_RISK, ID_APPLY, ID_OPENCFG, ID_UPDATES, ID_CLOSE, ID_PREVIEW, ID_SPEED, ID_SPEEDVAL, ID_PREVIEWBTN, ID_FILL, ID_CLOCK24, ID_CLOCKSEC, ID_WAKE, ID_EDGE, ID_EDGESPIN,
+       ID_STARS, ID_STARSVAL, ID_STARSPD, ID_STARSPDVAL, ID_CSIZE, ID_CSIZEVAL, ID_FADE, ID_FADEVAL,
+       ID_STYLE0 = 140, ID_MONITOR = 200, ID_HEAD = 300, ID_GRAY, ID_TEXT };
 static const COLORREF BG = RGB(30, 31, 34), PANEL = RGB(43, 45, 49), TEXTC = RGB(226, 228, 231), GRAYC = RGB(137, 141, 148),
                       BLUE = RGB(79, 142, 247), ACCENT = RGB(47, 107, 235), BUTTON = RGB(52, 54, 59), EDGE = RGB(78, 80, 86);
 static const COLORREF GOOD = RGB(76, 200, 120), WARN = RGB(240, 180, 60), BAD = RGB(235, 90, 90);
@@ -717,6 +797,12 @@ static int curStyle;
 static std::vector<HWND> headings;
 static ULONGLONG previewStart;
 static int S(int v) { return MulDiv(v, dpi, 96); }
+static bool IsCheck(int id) {
+    return id == ID_DRIFT || id == ID_MEDIA || id == ID_DEBUG || id == ID_STARTUP || id == ID_FILL || id == ID_CLOCK24 ||
+           id == ID_CLOCKSEC || id == ID_WAKE || (id >= ID_MONITOR && id < ID_HEAD);
+}
+static std::vector<HWND> grpBright, grpCustom, grpStars, grpClock;
+static const wchar_t* Suffix(int id) { return id == ID_BRIGHT || id == ID_CSIZE ? L"%" : id == ID_FADE ? L" s" : L""; }
 static Color Col(COLORREF c) { return Color(255, GetRValue(c), GetGValue(c), GetBValue(c)); }
 
 static std::wstring Text(int id) {
@@ -730,6 +816,18 @@ static void SetCheck(int id, bool on) {
     checks[id] = on;
     if (hSettings) InvalidateRect(GetDlgItem(hSettings, id), nullptr, FALSE);
 }
+static int SliderPos(int id) { return (int)SendDlgItemMessageW(hSettings, id, TBM_GETPOS, 0, 0); }
+static void SetSlider(int id, int v) {
+    SendDlgItemMessageW(hSettings, id, TBM_SETPOS, TRUE, v);
+    SetDlgItemTextW(hSettings, id + 1, (std::to_wstring(v) + Suffix(id)).c_str());
+}
+static void ShowGroups() {
+    auto show = [](std::vector<HWND>& v, bool on) { for (HWND h : v) ShowWindow(h, on ? SW_SHOW : SW_HIDE); };
+    show(grpBright, curStyle != 0);
+    show(grpCustom, curStyle == 3);
+    show(grpStars, curStyle == 1);
+    show(grpClock, curStyle == 2);
+}
 static int Brightness() { return (int)SendDlgItemMessageW(hSettings, ID_BRIGHT, TBM_GETPOS, 0, 0); }
 
 // Read the controls without validating them (also drives the live preview).
@@ -739,9 +837,19 @@ static Cfg ControlsCfg() {
     BOOL ok;
     c.idle = GetDlgItemInt(hSettings, ID_IDLE, &ok, FALSE);
     c.brightness = Brightness();
+    c.driftSpeed = SliderPos(ID_SPEED);
+    c.starCount = SliderPos(ID_STARS);
+    c.starSpeed = SliderPos(ID_STARSPD);
+    c.clockSize = SliderPos(ID_CSIZE);
+    c.fade = SliderPos(ID_FADE);
+    c.edge = GetDlgItemInt(hSettings, ID_EDGE, &ok, FALSE);
     c.style = curStyle;
     c.image = Text(ID_PATH);
     c.drift = Checked(ID_DRIFT);
+    c.fill = Checked(ID_FILL);
+    c.clock24 = Checked(ID_CLOCK24);
+    c.clockSeconds = Checked(ID_CLOCKSEC);
+    c.wake = Checked(ID_WAKE);
     c.media = Checked(ID_MEDIA);
     c.debug = Checked(ID_DEBUG);
     c.startup = Checked(ID_STARTUP);
@@ -758,6 +866,7 @@ static bool ReadControls(Cfg& c, bool report) {
     auto fail = [&](const wchar_t* why) { if (report) MessageBoxW(hSettings, why, L"PixelWard", MB_ICONWARNING); return false; };
     c = ControlsCfg();
     if (c.idle < 5 || c.idle > 86400) return fail(L"Idle timeout must be between 5 and 86400 seconds.");
+    if (c.edge > 32) return fail(L"Edge compensation must be between 0 and 32 pixels.");
     UINT mods, vk;
     if (!ParseHotkey(c.hotkey, &mods, &vk))
         return fail(L"Use a shortcut such as Ctrl+Alt+O (modifier plus letter, digit or F1-F24), or leave it empty.");
@@ -766,6 +875,15 @@ static bool ReadControls(Cfg& c, bool report) {
         if (test.GetLastStatus() != Ok) return fail(L"Select a readable image or GIF.");
     }
     return true;
+}
+
+// Apply is only available while the controls differ from the saved settings.
+static void UpdateApply() {
+    if (!Ready()) return;
+    HWND button = GetDlgItem(hSettings, ID_APPLY);
+    bool dirty = !(ControlsCfg() == g);
+    if (IsWindowEnabled(button) != dirty) EnableWindow(button, dirty);
+    InvalidateRect(button, nullptr, FALSE);
 }
 
 static void UpdateRisk() {
@@ -793,19 +911,30 @@ static void UpdateRisk() {
 
 static void FillControls() {
     SetDlgItemInt(hSettings, ID_IDLE, g.idle, FALSE);
-    SendDlgItemMessageW(hSettings, ID_BRIGHT, TBM_SETPOS, TRUE, g.brightness);
-    SetDlgItemTextW(hSettings, ID_BRIGHTVAL, (std::to_wstring(g.brightness) + L"%").c_str());
+    SetSlider(ID_BRIGHT, g.brightness);
+    SetSlider(ID_SPEED, g.driftSpeed);
+    SetSlider(ID_STARS, g.starCount);
+    SetSlider(ID_STARSPD, g.starSpeed);
+    SetSlider(ID_CSIZE, g.clockSize);
+    SetSlider(ID_FADE, g.fade);
+    SetDlgItemInt(hSettings, ID_EDGE, g.edge, FALSE);
     SetDlgItemTextW(hSettings, ID_PATH, g.image.c_str());
     SetDlgItemTextW(hSettings, ID_HOTKEY, g.hotkey.c_str());
     curStyle = g.style;
     for (int i = 0; i < 4; ++i) InvalidateRect(GetDlgItem(hSettings, ID_STYLE0 + i), nullptr, FALSE);
     SetCheck(ID_DRIFT, g.drift);
+    SetCheck(ID_FILL, g.fill);
+    SetCheck(ID_CLOCK24, g.clock24);
+    SetCheck(ID_CLOCKSEC, g.clockSeconds);
+    SetCheck(ID_WAKE, g.wake);
     SetCheck(ID_MEDIA, g.media);
     SetCheck(ID_DEBUG, g.debug);
     SetCheck(ID_STARTUP, g.startup);
     std::vector<Mon> monitors = Monitors();
     for (size_t i = 0; i < monitors.size(); ++i) SetCheck(ID_MONITOR + (int)i, Enabled(g, monitors[i].name));
+    ShowGroups();
     UpdateRisk();
+    UpdateApply();
 }
 
 static void ApplySettings() {
@@ -816,6 +945,7 @@ static void ApplySettings() {
     if (!SaveConfig(g)) MessageBoxW(hSettings, L"Could not save settings.", L"PixelWard", MB_ICONWARNING);
     SetStartup(g.startup);
     RegisterToggleKey(hMain, g.hotkey, true);
+    UpdateApply();
 }
 
 static void RoundFill(Graphics& gr, RectF r, REAL radius, Color color) {
@@ -832,8 +962,8 @@ static void RoundFill(Graphics& gr, RectF r, REAL radius, Color color) {
 
 static void DrawButton(const DRAWITEMSTRUCT* d) {
     int id = (int)d->CtlID;
-    bool pressed = d->itemState & ODS_SELECTED, focus = d->itemState & ODS_FOCUS;
-    bool check = id == ID_DRIFT || id == ID_MEDIA || id == ID_DEBUG || id == ID_STARTUP || (id >= ID_MONITOR && id < ID_HEAD);
+    bool pressed = d->itemState & ODS_SELECTED, focus = d->itemState & ODS_FOCUS, disabled = d->itemState & ODS_DISABLED;
+    bool check = IsCheck(id);
     bool style = id >= ID_STYLE0 && id < ID_STYLE0 + 4;
     HDC dc = d->hDC;
     RECT rc = d->rcItem;
@@ -869,10 +999,11 @@ static void DrawButton(const DRAWITEMSTRUCT* d) {
     } else {
         COLORREF fill = style ? (curStyle == id - ID_STYLE0 ? ACCENT : BUTTON) : (id == ID_APPLY ? ACCENT : BUTTON);
         if (pressed) fill = RGB(GetRValue(fill) * 3 / 4, GetGValue(fill) * 3 / 4, GetBValue(fill) * 3 / 4);
+        if (disabled) fill = RGB(38, 39, 43);
         RoundFill(gr, RectF(.5f, .5f, (REAL)(rc.right - rc.left - 1), (REAL)(rc.bottom - rc.top - 1)), (REAL)S(5), Col(fill));
-        SetTextColor(dc, RGB(255, 255, 255));
+        SetTextColor(dc, disabled ? RGB(95, 98, 105) : RGB(255, 255, 255));
         DrawTextW(dc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (focus) {
+        if (focus && !disabled) {
             RECT f = rc;
             InflateRect(&f, -S(3), -S(3));
             DrawFocusRect(dc, &f);
@@ -882,11 +1013,12 @@ static void DrawButton(const DRAWITEMSTRUCT* d) {
 
 static LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    case WM_CREATE: SetTimer(hwnd, 1, 50, nullptr); return 0;
+    case WM_CREATE: SetTimer(hwnd, 1, 20, nullptr); return 0;
     case WM_TIMER: InvalidateRect(hwnd, nullptr, FALSE); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         Cfg c = ControlsCfg();
+        c.fade = 0;
         if (c.style == 3 && previewPic.path != c.image) previewPic.Load(c.image);
         PaintWindow(hwnd, c, previewPic, GetTickCount64() - previewStart);
         return 0;
@@ -908,6 +1040,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
                      GetSystemMetricsForDpi(SM_CXSMICON, dpi), GetSystemMetricsForDpi(SM_CYSMICON, dpi), LR_DEFAULTCOLOR));
         headings.clear();
+        grpBright.clear();
+        grpCustom.clear();
+        grpStars.clear();
+        grpClock.clear();
         auto child = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, DWORD ex = 0) {
             return CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), hwnd,
                                    (HMENU)(INT_PTR)id, hInst, nullptr);
@@ -922,10 +1058,18 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return e;
         };
         auto push = [&](const wchar_t* text, int x, int y, int w, int h, int id) {
-            child(L"BUTTON", text, WS_TABSTOP | BS_OWNERDRAW, x, y, w, h, id);
+            return child(L"BUTTON", text, WS_TABSTOP | BS_OWNERDRAW, x, y, w, h, id);
         };
         auto checkbox = [&](const wchar_t* text, int x, int y, int w, int id) {
-            child(L"BUTTON", text, WS_TABSTOP | BS_OWNERDRAW, x, y, w, 24, id);
+            return child(L"BUTTON", text, WS_TABSTOP | BS_OWNERDRAW, x, y, w, 24, id);
+        };
+        auto slider = [&](std::vector<HWND>& group, const wchar_t* text, int y, int id, int lo, int hi) {
+            group.push_back(label(text, 384, y + 4, 90));
+            HWND bar = child(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, 474, y, 170, 28, id);
+            SendMessageW(bar, TBM_SETRANGE, TRUE, MAKELONG(lo, hi));
+            SetWindowTheme(bar, L"DarkMode_Explorer", nullptr);
+            group.push_back(bar);
+            group.push_back(label(L"", 650, y + 4, 46, 20, id + 1));
         };
 
         // Left column
@@ -937,42 +1081,56 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         SendMessageW(spin, UDM_SETBUDDY, (WPARAM)idle, 0);
         SendMessageW(spin, UDM_SETRANGE32, 5, 86400);
         SetWindowTheme(spin, L"DarkMode_Explorer", nullptr);
-        heading(L"BEHAVIOR", 24, 96);
-        checkbox(L"Stay off while audio is playing", 24, 124, 330, ID_MEDIA);
-        checkbox(L"Debug mode", 24, 154, 330, ID_DEBUG);
-        checkbox(L"Start PixelWard with Windows", 24, 184, 330, ID_STARTUP);
-        heading(L"MONITORS", 24, 228);
+        label(L"Edge compensation (px):", 24, 86, 170);
+        HWND edge = edit(200, 82, 100, ID_EDGE, ES_NUMBER);
+        HWND edgeSpin = child(UPDOWN_CLASSW, nullptr, UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
+                              0, 0, 0, 0, ID_EDGESPIN);
+        SendMessageW(edgeSpin, UDM_SETBUDDY, (WPARAM)edge, 0);
+        SendMessageW(edgeSpin, UDM_SETRANGE32, 0, 32);
+        SetWindowTheme(edgeSpin, L"DarkMode_Explorer", nullptr);
+        heading(L"BEHAVIOR", 24, 126);
+        checkbox(L"Stay off while audio is playing", 24, 154, 330, ID_MEDIA);
+        checkbox(L"Stay off while an app keeps the display awake", 24, 182, 330, ID_WAKE);
+        checkbox(L"Debug mode", 24, 210, 330, ID_DEBUG);
+        checkbox(L"Start PixelWard with Windows", 24, 238, 330, ID_STARTUP);
+        heading(L"MONITORS", 24, 282);
         std::vector<Mon> monitors = Monitors();
-        int y = 256;
+        int y = 310;
         for (size_t i = 0; i < monitors.size(); ++i, y += 30) checkbox(monitors[i].label.c_str(), 24, y, 330, ID_MONITOR + (int)i);
-        int bottom = max(548, y + 20);
+        int bottom = max(608, y + 20);
 
-        // Right column
+        // Right column: options for the selected style share one area
         heading(L"SCREEN SAVER", 384, 20);
         for (int i = 0; i < 4; ++i) push(STYLES[i], 384 + i * 80, 46, 74, 34, ID_STYLE0 + i);
-        label(L"Image / GIF:", 384, 98, 90);
-        edit(476, 94, 138, ID_PATH);
-        push(L"Browse...", 620, 94, 76, 26, ID_BROWSE);
-        label(L"Brightness:", 384, 134, 90);
-        HWND slider = child(TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, 474, 130, 170, 28, ID_BRIGHT);
-        SendMessageW(slider, TBM_SETRANGE, TRUE, MAKELONG(1, 100));
-        SetWindowTheme(slider, L"DarkMode_Explorer", nullptr);
-        label(L"100%", 650, 134, 46, 20, ID_BRIGHTVAL);
-        checkbox(L"Slowly drift the image (burn-in protection)", 384, 170, 312, ID_DRIFT);
-        label(L"Toggle hotkey:", 384, 208, 100);
-        edit(490, 204, 100, ID_HOTKEY);
-        label(L"e.g. Ctrl+Alt+O", 598, 208, 100, 20, ID_GRAY);
-        heading(L"LIVE PREVIEW", 384, 246);
-        child(L"PixelWardPreview", L"", 0, 384, 272, 312, 176, ID_PREVIEW);
-        label(L"", 384, 456, 312, 38, ID_RISK);
+        slider(grpBright, L"Brightness:", 98, ID_BRIGHT, 1, 100);
+        grpCustom.push_back(label(L"Image / GIF:", 384, 136, 90));
+        grpCustom.push_back(edit(476, 132, 138, ID_PATH));
+        grpCustom.push_back(push(L"Browse...", 620, 132, 76, 26, ID_BROWSE));
+        grpCustom.push_back(checkbox(L"Fill the screen (crop to fit)", 384, 166, 312, ID_FILL));
+        grpCustom.push_back(checkbox(L"Slowly drift the image (burn-in protection)", 384, 194, 312, ID_DRIFT));
+        slider(grpCustom, L"Drift speed:", 222, ID_SPEED, 1, 100);
+        slider(grpStars, L"Star count:", 132, ID_STARS, 20, 600);
+        slider(grpStars, L"Star speed:", 166, ID_STARSPD, 10, 200);
+        grpClock.push_back(checkbox(L"24-hour clock", 384, 132, 312, ID_CLOCK24));
+        grpClock.push_back(checkbox(L"Show seconds", 384, 160, 312, ID_CLOCKSEC));
+        slider(grpClock, L"Size:", 190, ID_CSIZE, 40, 250);
+        std::vector<HWND> always;
+        slider(always, L"Fade in:", 266, ID_FADE, 0, 10);
+        label(L"Toggle hotkey:", 384, 304, 100);
+        edit(490, 300, 100, ID_HOTKEY);
+        label(L"e.g. Ctrl+Alt+O", 598, 304, 100, 20, ID_GRAY);
+        heading(L"LIVE PREVIEW", 384, 340);
+        child(L"PixelWardPreview", L"", 0, 384, 366, 312, 130, ID_PREVIEW);
+        label(L"", 384, 502, 312, 38, ID_RISK);
         label(L"Use at your own risk: burn-in scores are estimates, not guarantees. The authors accept no responsibility "
-              L"for panel damage.", 384, 500, 312, 44, ID_GRAY);
+              L"for panel damage.", 384, 546, 312, 44, ID_GRAY);
 
         // Bottom row
-        push(L"Apply", 24, bottom, 110, 36, ID_APPLY);
-        push(L"Open config file", 142, bottom, 130, 36, ID_OPENCFG);
-        push(L"Close", 280, bottom, 74, 36, ID_CLOSE);
-        push(L"Check for updates", 546, bottom, 150, 36, ID_UPDATES);
+        push(L"Apply", 24, bottom, 84, 36, ID_APPLY);
+        push(L"Preview", 116, bottom, 84, 36, ID_PREVIEWBTN);
+        push(L"Open config file", 208, bottom, 124, 36, ID_OPENCFG);
+        push(L"Check for updates", 340, bottom, 150, 36, ID_UPDATES);
+        push(L"Close", 622, bottom, 74, 36, ID_CLOSE);
 
         EnumChildWindows(hwnd, [](HWND c, LPARAM) -> BOOL { SendMessageW(c, WM_SETFONT, (WPARAM)uiFont, TRUE); return TRUE; }, 0);
         for (HWND h : headings) SendMessageW(h, WM_SETFONT, (WPARAM)boldFont, TRUE);
@@ -994,18 +1152,23 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     }
     case WM_DRAWITEM: DrawButton((const DRAWITEMSTRUCT*)lp); return TRUE;
     case WM_HSCROLL:
-        if ((HWND)lp == GetDlgItem(hwnd, ID_BRIGHT)) {
-            SetDlgItemTextW(hwnd, ID_BRIGHTVAL, (std::to_wstring(Brightness()) + L"%").c_str());
-            SetTimer(hwnd, 1, 200, nullptr);
+        {
+            int id = GetDlgCtrlID((HWND)lp);
+            if (id >= ID_BRIGHT && id <= ID_FADE && SendMessageW((HWND)lp, TBM_GETRANGEMAX, 0, 0) > 0) {
+                SetDlgItemTextW(hwnd, id + 1, (std::to_wstring(SliderPos(id)) + Suffix(id)).c_str());
+                if (id == ID_BRIGHT) SetTimer(hwnd, 1, 200, nullptr);
+            }
         }
+        UpdateApply();
         return 0;
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
-        bool check = id == ID_DRIFT || id == ID_MEDIA || id == ID_DEBUG || id == ID_STARTUP || (id >= ID_MONITOR && id < ID_HEAD);
+        bool check = IsCheck(id);
         if (id == ID_PATH && code == EN_CHANGE) SetTimer(hwnd, 1, 400, nullptr);
         else if (id >= ID_STYLE0 && id < ID_STYLE0 + 4 && code == BN_CLICKED) {
             curStyle = id - ID_STYLE0;
             for (int i = 0; i < 4; ++i) InvalidateRect(GetDlgItem(hwnd, ID_STYLE0 + i), nullptr, FALSE);
+            ShowGroups();
             UpdateRisk();
         } else if (check && code == BN_CLICKED) {
             SetCheck(id, !checks[id]);
@@ -1022,6 +1185,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 SetDlgItemTextW(hwnd, ID_PATH, file);
                 curStyle = 3;
                 for (int i = 0; i < 4; ++i) InvalidateRect(GetDlgItem(hwnd, ID_STYLE0 + i), nullptr, FALSE);
+                ShowGroups();
                 UpdateRisk();
             }
         } else if (id == ID_APPLY && code == BN_CLICKED) ApplySettings();
@@ -1029,7 +1193,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             SaveConfig(g);
             ShellExecuteW(hwnd, L"open", IniPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         } else if (id == ID_UPDATES && code == BN_CLICKED) CheckForUpdates();
+        else if (id == ID_PREVIEWBTN && code == BN_CLICKED) { Cfg c; if (ReadControls(c, true)) StartSaver(true, c); }
         else if (id == ID_CLOSE && code == BN_CLICKED) ShowWindow(hwnd, SW_HIDE);
+        UpdateApply();
         return 0;
     }
     case WM_TIMER: KillTimer(hwnd, 1); UpdateRisk(); return 0;
@@ -1073,7 +1239,7 @@ static void TrayMenu() {
     else if (cmd >= CMD_STYLE && cmd < CMD_STYLE + 4) {
         int style = cmd - CMD_STYLE;
         if (style == 3 && Image(g.image.c_str()).GetLastStatus() != Ok) ShowSettings();   // choose an image first
-        else { g.style = style; SaveConfig(g); }
+        else { g.style = style; SaveConfig(g); if (hSettings) FillControls(); }
     } else if (cmd == CMD_SETTINGS) ShowSettings();
     else if (cmd == CMD_STARTUP) { g.startup = !g.startup; SetStartup(g.startup); SaveConfig(g); }
     else if (cmd == CMD_UPDATES) CheckForUpdates();
@@ -1130,14 +1296,15 @@ static int SelfTest(const wchar_t* report) {
     int a[3], b[3];
     check(ParseVersion("1.2.10", a) && ParseVersion("1.10.0", b) && std::lexicographical_compare(a, a + 3, b, b + 3), "version order");
     Cfg c;
-    c.idle = 77; c.style = 2; c.brightness = 33; c.drift = false; c.image = L"C:\\x ; y\\\x661f.png"; c.hotkey = L"Ctrl+Shift+F9";
+    c.idle = 77; c.style = 2; c.brightness = 33; c.driftSpeed = 55; c.starCount = 250; c.clock24 = false; c.fade = 3; c.edge = 4; c.wake = false; c.fill = true; c.drift = false; c.image = L"C:\\x ; y\\\x661f.png"; c.hotkey = L"Ctrl+Shift+F9";
     std::vector<Mon> monitors = Monitors();
     check(!monitors.empty(), "monitors found");
     if (!monitors.empty()) c.off.push_back(monitors[0].name);
     check(SaveConfig(c), "config saves");
     Cfg loaded;
     LoadConfig(loaded);
-    check(loaded.idle == 77 && loaded.style == 2 && loaded.brightness == 33 && !loaded.drift && loaded.image == c.image &&
+    check(loaded.idle == 77 && loaded.driftSpeed == 55 && loaded.starCount == 250 && !loaded.clock24 && loaded.fade == 3 && loaded.edge == 4 &&
+          !loaded.wake && loaded.fill && loaded.style == 2 && loaded.brightness == 33 && !loaded.drift && loaded.image == c.image &&
           loaded.hotkey == c.hotkey && loaded.off == c.off, "config round trip");
     for (int white = 1; white >= 0; --white) {
         Bitmap bitmap(50, 50, PixelFormat32bppARGB);
