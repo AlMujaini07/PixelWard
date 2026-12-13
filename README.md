@@ -52,9 +52,10 @@ build\pixelward.exe --selftest build\selftest.txt
 
 ## Linux (Debian / Ubuntu)
 
-Download the `.deb` from the releases page and run `sudo apt install ./pixelward_1.0.0_all.deb`,
+Download the `.deb` from the releases page and run `sudo apt install ./pixelward_1.0.0_amd64.deb`,
 then open PixelWard from the applications menu or run `pixelward`. Build it from source with
-`bash linux/package.sh`.
+`bash linux/package.sh` (needs cmake, qtbase5-dev, libx11-dev, libxss-dev and dpkg-dev).
+The Linux edition is native C++ with Qt 5 and runs as a single small binary.
 
 Select monitors, adjust the timeout, and click **Preview** to try changes or **Apply** to save.
 Leave PixelWard running. On desktops with a system tray, closing Settings hides it there.
@@ -71,7 +72,7 @@ Other Wayland sessions support manual activation only. Independent idle timers f
 monitor are not implemented.
 
 On other distributions, extract the `.tar.gz` release and run `sudo ./install.sh`
-(`sudo ./install.sh uninstall` removes it). It needs Python 3, PyQt5, python-xlib and libXss.
+(`sudo ./install.sh uninstall` removes it). It needs Qt 5 (Widgets, DBus, Network, SVG) and libXss; packages are built for x86-64 only.
 In-app updates only work with the Debian package.
 
 ## Releases

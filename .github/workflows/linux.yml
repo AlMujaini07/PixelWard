@@ -10,15 +10,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Package and install
+      - name: Build and package
         run: |
-          bash linux/package.sh
           sudo apt-get update -qq
+          sudo apt-get install -y build-essential cmake dpkg-dev qtbase5-dev libx11-dev libxss-dev
+          bash linux/package.sh
+      - name: Install the package
+        run: |
           sudo apt-get install -y ./build/*.deb xvfb xauth desktop-file-utils xdotool dbus-daemon python3-dbus python3-gi
           desktop-file-validate linux/pixelward.desktop
           tar -tzf build/*.tar.gz | grep -q install.sh
+          dpkg-deb -I build/*.deb | grep Depends
       - name: Test installed X11 application
-        run: xvfb-run -a dbus-run-session -- /usr/bin/python3 -X faulthandler linux/test.py
+        run: xvfb-run -a dbus-run-session -- build/linux/pixelward-test
       - uses: actions/upload-artifact@v4
         with:
           name: pixelward_linux

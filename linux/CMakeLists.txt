@@ -1,0 +1,31 @@
+cmake_minimum_required(VERSION 3.16)
+project(pixelward LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+if(NOT PIXELWARD_VERSION)
+  set(PIXELWARD_VERSION "dev")
+endif()
+
+find_package(Qt5 REQUIRED COMPONENTS Widgets DBus Network Test)
+find_package(X11 REQUIRED)
+if(NOT X11_Xscreensaver_FOUND)
+  message(FATAL_ERROR "libXss development files are required (libxss-dev)")
+endif()
+
+add_library(pixelward_core STATIC src/pixelward.cpp src/x11.cpp src/pixelward.h)
+target_compile_definitions(pixelward_core PUBLIC PIXELWARD_VERSION="${PIXELWARD_VERSION}")
+target_compile_options(pixelward_core PUBLIC -Wall -Wextra)
+target_include_directories(pixelward_core PUBLIC ${X11_INCLUDE_DIR} ${X11_Xscreensaver_INCLUDE_PATH})
+target_link_libraries(pixelward_core PUBLIC Qt5::Widgets Qt5::DBus Qt5::Network ${X11_LIBRARIES} ${X11_Xscreensaver_LIB})
+
+add_executable(pixelward src/main.cpp)
+target_link_libraries(pixelward PRIVATE pixelward_core)
+
+add_executable(pixelward-test EXCLUDE_FROM_ALL src/test.cpp)
+target_link_libraries(pixelward-test PRIVATE pixelward_core Qt5::Test)
