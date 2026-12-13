@@ -22,6 +22,7 @@
 #include <commctrl.h>
 #include <uxtheme.h>
 #include <dwmapi.h>
+#include <shobjidl.h>
 using std::min;
 using std::max;
 #include <gdiplus.h>
@@ -665,6 +666,34 @@ static void SetStartup(bool on) {
     } else RegDeleteKeyValueW(HKEY_CURRENT_USER, key, L"PixelWard");
 }
 
+// A Start menu shortcut is what Windows Search indexes, so this makes PixelWard findable by name.
+static std::wstring ShortcutPath() {
+    PWSTR programs = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &programs))) return L"";
+    std::wstring path = std::wstring(programs) + L"\\PixelWard.lnk";
+    CoTaskMemFree(programs);
+    return path;
+}
+static void EnsureShortcut() {
+    std::wstring lnk = ShortcutPath();
+    wchar_t exe[MAX_PATH];
+    if (lnk.empty() || !GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+    std::wstring folder = exe;
+    folder.erase(folder.find_last_of(L'\\'));
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(ShellLink), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) return;
+    link->SetPath(exe);
+    link->SetWorkingDirectory(folder.c_str());
+    link->SetIconLocation(exe, 0);
+    link->SetDescription(L"OLED screen saver");
+    IPersistFile* file = nullptr;
+    if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&file)))) {
+        file->Save(lnk.c_str(), TRUE);   // rewritten every start so it follows the executable if it moves
+        file->Release();
+    }
+    link->Release();
+}
+
 static void RegisterToggleKey(HWND hwnd, const std::wstring& text, bool warn) {
     UnregisterHotKey(hwnd, 1);
     UINT mods, vk;
@@ -874,6 +903,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         previewStart = GetTickCount64();
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                     GetSystemMetricsForDpi(SM_CXICON, dpi), GetSystemMetricsForDpi(SM_CYICON, dpi), LR_DEFAULTCOLOR));
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                     GetSystemMetricsForDpi(SM_CXSMICON, dpi), GetSystemMetricsForDpi(SM_CYSMICON, dpi), LR_DEFAULTCOLOR));
         headings.clear();
         auto child = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, DWORD ex = 0) {
             return CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), hwnd,
@@ -1136,13 +1169,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     int argc;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    bool tray = false, toggle = false, selftest = false;
+    bool tray = false, toggle = false, selftest = false, uninstall = false;
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         tray |= a == L"--tray";
         toggle |= a == L"--toggle";
         debugLog |= a == L"--debug";
         selftest |= a == L"--selftest";
+        uninstall |= a == L"--uninstall";
+    }
+    if (uninstall) {   // remove the Start menu shortcut and the start-with-Windows entry
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        std::wstring lnk = ShortcutPath();
+        if (!lnk.empty()) DeleteFileW(lnk.c_str());
+        SetStartup(false);
+        return 0;
     }
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\PixelWard.Single");
     if (!selftest && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1169,6 +1210,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (GetModuleFileNameW(nullptr, exe, MAX_PATH) < MAX_PATH - 8) DeleteFileW((std::wstring(exe) + L".old").c_str());
     LoadConfig(g);
     debugLog |= g.debug;
+    if (!selftest && !GetEnvironmentVariableW(L"PIXELWARD_HOME", nullptr, 0)) EnsureShortcut();
     Log("PixelWard %s started", PIXELWARD_VERSION);
 
     WNDCLASSW cls = {};

@@ -27,6 +27,9 @@ The burn-in estimate cannot guarantee panel protection, and no setting can.
 Download `pixelward.exe` from the releases page and run it from a folder you can write to.
 Settings are stored in `%APPDATA%\PixelWard\settings.ini`. **Check for updates** downloads
 the new executable, verifies its SHA-256 checksum, asks before replacing itself, and restarts.
+On first run PixelWard adds a Start menu shortcut, so Windows Search finds it by name; the
+shortcut follows the executable if you move it. `pixelward.exe --uninstall` removes the shortcut
+and the start-with-Windows entry.
 Command line: `--tray` (start hidden), `--toggle` (start or stop the saver in the running
 instance), `--debug` (log to `%APPDATA%\PixelWard\pixelward.log`).
 
