@@ -18,7 +18,7 @@ jobs:
           desktop-file-validate linux/pixelward.desktop
           tar -tzf build/*.tar.gz | grep -q install.sh
       - name: Test installed X11 application
-        run: xvfb-run -a dbus-run-session -- /usr/bin/python3 linux/test.py
+        run: xvfb-run -a dbus-run-session -- /usr/bin/python3 -X faulthandler linux/test.py
       - uses: actions/upload-artifact@v4
         with:
           name: pixelward_linux
