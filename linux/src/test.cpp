@@ -160,14 +160,14 @@ int main(int argc, char** argv) {
         CHECK(!isBlocked(k, none, QStringLiteral("A")));
         Blockers playing;
         playing.media.playing = true;
-        playing.media.screens = {QStringLiteral("A")};
+        playing.media.screens = QStringList{QStringLiteral("A")};
         CHECK(isBlocked(k, playing, QStringLiteral("A")) && !isBlocked(k, playing, QStringLiteral("B")));
         playing.media.unattributed = true;
         CHECK(isBlocked(k, playing, QStringLiteral("B")));
         k.perMonitorAudio = false;
         Blockers other;
         other.media.playing = true;
-        other.media.screens = {QStringLiteral("A")};
+        other.media.screens = QStringList{QStringLiteral("A")};
         CHECK(isBlocked(k, other, QStringLiteral("B")));
         k.perMonitorAudio = true;
         k.perMonitor = false;
@@ -181,7 +181,7 @@ int main(int argc, char** argv) {
         awake.foreground = QStringLiteral("A");
         CHECK(isBlocked(k, awake, QStringLiteral("A")) && !isBlocked(k, awake, QStringLiteral("B")));
         Blockers full;
-        full.fullscreen.screens = {QStringLiteral("B")};
+        full.fullscreen.screens = QStringList{QStringLiteral("B")};
         CHECK(isBlocked(k, full, QStringLiteral("B")) && !isBlocked(k, full, QStringLiteral("A")));
         full.fullscreen.all = true;
         CHECK(isBlocked(k, full, QStringLiteral("A")));
