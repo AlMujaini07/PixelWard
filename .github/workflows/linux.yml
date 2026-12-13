@@ -1,6 +1,7 @@
 name: Linux package
 on:
   workflow_call:
+  workflow_dispatch:
   push:
     branches: [main]
     paths: ['linux/**', 'src/version.h', '.github/workflows/linux.yml']
