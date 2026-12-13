@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=PixelWard
+Comment=Configure the OLED screen saver
+Exec=pixelward
+Icon=pixelward
+Terminal=false
+StartupNotify=false
+Categories=Utility;
+Keywords=OLED;Screen Saver;Display;
+Actions=Toggle;
+
+[Desktop Action Toggle]
+Name=Start or stop screen saver
+Exec=pixelward --toggle

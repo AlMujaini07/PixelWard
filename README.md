@@ -1,0 +1,75 @@
+﻿# PixelWard
+
+An OLED screen saver for Windows and Linux (X11). Pick a black screen, starfield,
+bouncing clock, or your own image or GIF, and choose which monitors show it. The saver
+is a visual overlay, not a lock screen.
+
+## Features
+
+- Savers: black, starfield, bouncing clock, custom image or animated GIF
+- Per-monitor selection
+- Idle activation with a configurable timeout
+- Stays off while audio is playing (Windows: audible output; Linux: MPRIS, GNOME idle
+  inhibitors and PulseAudio/PipeWire streams)
+- Global hotkey to start or stop the saver (default `Ctrl+Alt+O`)
+- Burn-in risk estimate for custom images, with a suggested safer brightness
+- Brightness dimming and slow drift for custom images
+- Tray icon: click to start or stop, right-click for style, settings and updates
+- Start with Windows / at login
+- Checksum-verified updates from GitHub releases
+
+The burn-in estimate cannot guarantee panel protection, and no setting can.
+
+## Windows
+
+Download `pixelward.exe` from the releases page and run it from a folder you can write to.
+Settings are stored in `%APPDATA%\PixelWard\settings.ini`. **Check for updates** downloads
+the new executable, verifies its SHA-256 checksum, asks before replacing itself, and restarts.
+Command line: `--tray` (start hidden), `--toggle` (start or stop the saver in the running
+instance), `--debug` (log to `%APPDATA%\PixelWard\pixelward.log`).
+
+Per-monitor idle timers are not implemented: one idle timer drives all enabled monitors.
+
+### Build
+
+Requires Visual Studio 2019 or later with the C++ build tools.
+
+```
+build.bat
+build\pixelward.exe --selftest build\selftest.txt
+```
+
+## Linux (Debian / Ubuntu)
+
+Download the `.deb` from the releases page and run `sudo apt install ./pixelward_1.0.0_all.deb`,
+then open PixelWard from the applications menu or run `pixelward`. Build it from source with
+`bash linux/package.sh`.
+
+Select monitors, adjust the timeout, and click **Preview** to try changes or **Apply** to save.
+Leave PixelWard running. On desktops with a system tray, closing Settings hides it there.
+**Check for updates** finds the latest release, verifies its SHA-256 checksum, and installs it
+with apt after an administrator prompt (needs `pkexec`), then restarts.
+
+**Start PixelWard at login** is optional. On X11, `Ctrl+Alt+O` toggles the saver and can be
+changed in Settings. On Wayland, assign `pixelward --toggle` to a shortcut in the desktop
+settings. `pixelward --version` prints the version and `pixelward --debug` logs to
+`~/.local/state/pixelward/pixelward.log`.
+
+Automatic activation uses the X11 idle timer, or GNOME Mutter's idle monitor on Wayland.
+Other Wayland sessions support manual activation only. Independent idle timers for each
+monitor are not implemented.
+
+On other distributions, extract the `.tar.gz` release and run `sudo ./install.sh`
+(`sudo ./install.sh uninstall` removes it). It needs Python 3, PyQt5, python-xlib and libXss.
+In-app updates only work with the Debian package.
+
+## Releases
+
+Update `src/version.h`, then push a matching stable tag such as `v1.0.1`. The workflow tests the
+Linux package, builds the Windows executable, attests build provenance, and creates a draft
+release with both builds, the Windows update manifest and SHA-256 checksums. Verify a download
+with `gh attestation verify <file> --repo AlMujaini07/pixelward`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  linux:
+    uses: ./.github/workflows/linux.yml
+    permissions:
+      contents: read
+  release:
+    needs: linux
+    name: Create Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build versioned release and checksum
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -notmatch '^v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$') {
+            throw 'Expected a stable tag such as v1.0.1'
+          }
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          if (!(Get-Content src/version.h).Contains("#define PIXELWARD_VERSION `"$version`"")) {
+            throw 'Update src/version.h before tagging'
+          }
+          .\build.bat
+          if ($LASTEXITCODE -or !(Test-Path build/pixelward.exe)) { throw 'Build failed' }
+          $hash = (Get-FileHash build/pixelward.exe -Algorithm SHA256).Hash
+          "$version $hash" | Set-Content build/pixelward-update.txt -Encoding ascii
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pixelward_linux
+          path: build
+      - name: Hash release assets
+        shell: pwsh
+        run: |
+          Get-FileHash build/pixelward.exe,build/*.deb,build/*.tar.gz,build/pixelward-update.txt | ForEach-Object {
+            "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
+          } | Set-Content build/SHA256SUMS -Encoding ascii
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            build/pixelward.exe
+            build/*.deb
+            build/*.tar.gz
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            build/pixelward.exe
+            build/pixelward-update.txt
+            build/*.deb
+            build/*.tar.gz
+            build/SHA256SUMS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

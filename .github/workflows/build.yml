@@ -1,0 +1,28 @@
+﻿name: Build
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'build.bat', '.github/workflows/build.yml']
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build
+        shell: cmd
+        run: build.bat
+      - name: Self-test
+        shell: pwsh
+        run: |
+          $env:PIXELWARD_HOME = "$PWD\build\testhome"
+          $p = Start-Process build\pixelward.exe -ArgumentList '--selftest', "$PWD\build\selftest.txt" -PassThru -Wait
+          Get-Content build\selftest.txt
+          if ($p.ExitCode) { throw 'Self-test failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pixelward_exe
+          path: build/pixelward.exe

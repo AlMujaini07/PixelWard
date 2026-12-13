@@ -1,0 +1,32 @@
+.TH PIXELWARD 1 "" "PixelWard"
+.SH NAME
+pixelward \- OLED screen saver with per-monitor selection
+.SH SYNOPSIS
+.B pixelward
+[\fB\-\-background\fR | \fB\-\-toggle\fR | \fB\-\-debug\fR | \fB\-\-version\fR]
+.SH DESCRIPTION
+Shows a black screen, starfield, bouncing clock, image or GIF on selected monitors
+after the session is idle. The saver is a visual overlay and does not lock the session.
+.SH OPTIONS
+.TP
+.B \-\-background
+Start hidden in the system tray, or minimized without one. Used by start at login.
+.TP
+.B \-\-toggle
+Start or stop the saver in the running instance, launching PixelWard if needed.
+Bind this to a desktop shortcut on Wayland.
+.TP
+.B \-\-debug
+Write a log to ~/.local/state/pixelward/pixelward.log (also enabled by PIXELWARD_DEBUG=1).
+.TP
+.B \-\-version
+Print the version and exit.
+.SH FILES
+.TP
+.I ~/.config/PixelWard/PixelWard.conf
+Saved settings.
+.TP
+.I ~/.config/autostart/pixelward.desktop
+Created by Start PixelWard at login.
+.SH SEE ALSO
+https://github.com/AlMujaini07/pixelward
