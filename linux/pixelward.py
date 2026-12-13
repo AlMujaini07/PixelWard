@@ -196,7 +196,7 @@ class Updater(Core.QObject):
 
     def get(self, url, limit, done):
         request = Net.QNetworkRequest(Core.QUrl(url))
-        request.setRedirectPolicy(Net.QNetworkRequest.NoLessSafeRedirectPolicy)
+        request.setAttribute(Net.QNetworkRequest.RedirectPolicyAttribute, Net.QNetworkRequest.NoLessSafeRedirectPolicy)
         if hasattr(request, "setTransferTimeout"):
             request.setTransferTimeout(20000)
         reply = self.net.get(request)
@@ -592,6 +592,9 @@ class Settings(W.QWidget):
     def tray_icons(base):
         """Plain icon while idle and the same icon with a green badge while the saver runs."""
         idle = base.pixmap(64, 64)
+        if idle.isNull():   # no icon theme available, e.g. a minimal or headless session
+            idle = Gui.QPixmap(64, 64)
+            idle.fill(Qt.black)
         active = Gui.QPixmap(idle)
         painter = Gui.QPainter(active)
         painter.setRenderHint(Gui.QPainter.Antialiasing)
