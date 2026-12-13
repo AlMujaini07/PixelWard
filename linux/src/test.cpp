@@ -140,8 +140,11 @@ int main(int argc, char** argv) {
     CHECK(accessibleName(s.path) == QStringLiteral("Image or GIF file"));
     CHECK(accessibleName(s.browse).contains(QStringLiteral("Browse")));
     CHECK(accessibleName(s.hotkey) == QStringLiteral("Toggle hotkey"));
-    CHECK(accessibleName(s.styleBox) == QStringLiteral("Screen saver"));
-    CHECK(accessibleName(s.clockFont) == QStringLiteral("Font"));
+    // Combo boxes report their current text through the interface, so check the name they are given instead.
+    CHECK(s.styleBox->accessibleName() == QStringLiteral("Screen saver") && s.clockFont->accessibleName() == QStringLiteral("Font") &&
+          s.clockColor->accessibleName() == QStringLiteral("Color"));
+    CHECK(QAccessible::queryAccessibleInterface(s.styleBox)->role() == QAccessible::ComboBox);
+    CHECK(QAccessible::queryAccessibleInterface(s.media)->role() == QAccessible::CheckBox);
     for (QCheckBox* box : s.boxes) CHECK(!accessibleName(box).isEmpty());
 
     // Audio streams, per-monitor decisions and session checks
