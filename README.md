@@ -27,6 +27,8 @@ The burn-in estimate cannot guarantee panel protection, and no setting can.
 ## Windows
 
 Download `pixelward.exe` from the releases page and run it from a folder you can write to.
+The executable is not code signed, so SmartScreen may warn on first run (choose **More info**, then
+**Run anyway**). Check the download with `gh attestation verify` (see Releases) before running it.
 Settings are stored in `%APPDATA%\PixelWard\settings.ini`. **Check for updates** downloads
 the new executable, verifies its SHA-256 checksum, asks before replacing itself, and restarts.
 On first run PixelWard adds a Start menu shortcut, so Windows Search finds it by name; the
@@ -77,7 +79,7 @@ In-app updates only work with the Debian package.
 
 ## Releases
 
-Update `src/version.h`, then push a matching stable tag such as `v1.0.1`. The workflow tests the
+Add a section to [CHANGELOG.md](CHANGELOG.md) and update `src/version.h`, then push a matching stable tag such as `v1.0.1`. The workflow tests the
 Linux package, builds the Windows executable, attests build provenance, and creates a draft
 release with both builds, the Windows update manifest and SHA-256 checksums. Verify a download
 with `gh attestation verify <file> --repo AlMujaini07/pixelward`.
